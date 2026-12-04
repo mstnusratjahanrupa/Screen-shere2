@@ -87,7 +87,7 @@ define(['./workbox-7d3ee283'], (function (workbox) { 'use strict';
     "revision": "92da0efc89eefbba64d3d0de5018b5c3"
   }, {
     "url": "index.html",
-    "revision": "2e4fbba11c0a03312b77d996ef388054"
+    "revision": "80a663b996ee72f9b66035bbfd4aadea"
   }, {
     "url": "icon.svg",
     "revision": "513bb77b86e179234f697d3fb960e28d"
@@ -96,21 +96,21 @@ define(['./workbox-7d3ee283'], (function (workbox) { 'use strict';
     "revision": "615e15f4334ba8a5db9b0187e453040e"
   }, {
     "url": "display/index.html",
-    "revision": "ee9d49564e10d1c3914182fe75dbbd80"
+    "revision": "7f82c6453b432e3afeebb511c40989cb"
   }, {
     "url": "assets/workbox-window.prod.es5-Bd17z0YL.js",
     "revision": null
   }, {
-    "url": "assets/src-Ylu0bl5Q.css",
+    "url": "assets/src-BLIu5c0y.css",
     "revision": null
   }, {
-    "url": "assets/src-CMBc3Eu_.js",
+    "url": "assets/src-BHWwcKLA.js",
     "revision": null
   }, {
-    "url": "assets/main-QFLBKUhW.js",
+    "url": "assets/main-C-IeVTHn.js",
     "revision": null
   }, {
-    "url": "assets/display-nH5rwwsy.js",
+    "url": "assets/display-BPQjeVVG.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",
