@@ -34,11 +34,16 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -58,14 +63,17 @@ public class CallMonitorService extends Service {
     public static final String ACTION_ACCEPT = "accept";
     public static final String ACTION_DECLINE = "decline";
 
-    private static final String SERVER_BASE_URL = "https://ais-pre-k637phfnhndwhd3oo6wocg-50543716192.asia-southeast1.run.app";
+    private static final String FIRESTORE_DOC_ROOT =
+        "projects/gen-lang-client-0702169967/databases/ai-studio-remixcastdesk-45b49879-13af-473f-ae55-9ad89e50dc5a/documents";
+    private static final String FIRESTORE_BASE_URL =
+        "https://firestore.googleapis.com/v1/" + FIRESTORE_DOC_ROOT;
     private static final String MONITOR_CHANNEL_ID = "chatmeet_call_monitor";
     private static final String INCOMING_CHANNEL_ID = "chatmeet_incoming_call_v3";
     private static final String MESSAGE_CHANNEL_ID = "chatmeet_messages_v2";
     private static final int MONITOR_NOTIFICATION_ID = 2001;
     private static final int CALL_NOTIFICATION_ID = 2002;
     private static final int MESSAGE_NOTIFICATION_ID = 2003;
-    private static final long POLL_INTERVAL_MS = 2000L;
+    private static final long POLL_INTERVAL_MS = 3000L;
     private static final long MAX_RING_DURATION_MS = 45000L;
 
     private static final Object RING_LOCK = new Object();
@@ -205,26 +213,73 @@ public class CallMonitorService extends Service {
             .apply();
     }
 
+    private static String optFirestoreString(@Nullable JSONObject fields, String key, String fallback) {
+        if (fields == null) return fallback;
+        JSONObject field = fields.optJSONObject(key);
+        if (field == null) return fallback;
+        String val = field.optString("stringValue", "");
+        return val.isEmpty() ? fallback : val;
+    }
+
+    private static long optFirestoreTimestampMs(@Nullable JSONObject fields, String key) {
+        if (fields == null) return 0L;
+        JSONObject field = fields.optJSONObject(key);
+        if (field == null) return 0L;
+        String iso = field.optString("timestampValue", "");
+        if (iso.isEmpty()) return 0L;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return Instant.parse(iso).toEpochMilli();
+            }
+            String normalized = iso.replaceAll("\\.\\d+Z$", "Z");
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+            sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+            Date parsed = sdf.parse(normalized);
+            return parsed != null ? parsed.getTime() : 0L;
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
     public static void updateDeviceCallStateInFirestore(String deviceId, String nextState) {
         if (deviceId == null || deviceId.isEmpty()) return;
         HttpURLConnection conn = null;
         try {
-            String encodedId = URLEncoder.encode(deviceId, "UTF-8");
-            String endpoint = SERVER_BASE_URL + "/api/devices/" + encodedId + "/call-state";
+            String endpoint = FIRESTORE_BASE_URL + ":commit";
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("PATCH");
+            conn.setRequestMethod("POST");
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(4500);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
 
-            JSONObject payload = new JSONObject();
-            payload.put("callState", nextState);
-            payload.put("activeRoomId", "");
-            payload.put("callId", "");
+            JSONObject fields = new JSONObject();
+            fields.put("callState", new JSONObject().put("stringValue", nextState));
+            fields.put("activeRoomId", new JSONObject().put("stringValue", ""));
+            fields.put("callId", new JSONObject().put("stringValue", ""));
 
-            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
+            JSONObject docObj = new JSONObject();
+            docObj.put("name", FIRESTORE_DOC_ROOT + "/devices/" + deviceId);
+            docObj.put("fields", fields);
+
+            JSONObject updateMask = new JSONObject();
+            updateMask.put("fieldPaths", new JSONArray(Arrays.asList("callState", "activeRoomId", "callId")));
+
+            JSONObject timeTransform = new JSONObject();
+            timeTransform.put("fieldPath", "updatedAt");
+            timeTransform.put("setToServerValue", "REQUEST_TIME");
+
+            JSONObject write = new JSONObject();
+            write.put("update", docObj);
+            write.put("updateMask", updateMask);
+            write.put("updateTransforms", new JSONArray().put(timeTransform));
+            write.put("currentDocument", new JSONObject().put("exists", true));
+
+            JSONObject root = new JSONObject();
+            root.put("writes", new JSONArray().put(write));
+
+            byte[] body = root.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(body);
             }
@@ -270,7 +325,7 @@ public class CallMonitorService extends Service {
 
         if (!running) {
             running = true;
-            scheduleNextPoll(300L);
+            scheduleNextPoll(350L);
         }
 
         return START_STICKY;
@@ -283,7 +338,7 @@ public class CallMonitorService extends Service {
             executor.execute(() -> {
                 pollTickCount++;
                 pollDeviceCallState();
-                if (!appInForeground) {
+                if (!appInForeground && (pollTickCount % 2 == 0)) {
                     pollIncomingMessages();
                 }
                 scheduleNextPoll(POLL_INTERVAL_MS);
@@ -299,7 +354,7 @@ public class CallMonitorService extends Service {
         HttpURLConnection conn = null;
         try {
             String encodedId = URLEncoder.encode(deviceId, "UTF-8");
-            String endpoint = SERVER_BASE_URL + "/api/devices/" + encodedId;
+            String endpoint = FIRESTORE_BASE_URL + "/devices/" + encodedId;
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
@@ -317,14 +372,13 @@ public class CallMonitorService extends Service {
                 }
             }
 
-            JSONObject root = new JSONObject(sb.toString());
-            JSONObject device = root.optJSONObject("device");
-            if (device == null) return;
+            JSONObject docObj = new JSONObject(sb.toString());
+            JSONObject fields = docObj.optJSONObject("fields");
+            if (fields == null) return;
 
-            String callState = device.optString("callState", "idle");
-            String callId = device.optString("callId", "");
-            String callerName = device.optString("name", "Israt Jahan");
-            if (callerName.isEmpty()) callerName = "Israt Jahan";
+            String callState = optFirestoreString(fields, "callState", "idle");
+            String callId = optFirestoreString(fields, "callId", "");
+            String callerName = optFirestoreString(fields, "name", "Israt Jahan");
 
             String storedDismissed = prefs.getString(KEY_DISMISSED_CALL_ID, "");
             String effectiveCallId = callId.isEmpty() ? "ring" : callId;
@@ -357,12 +411,31 @@ public class CallMonitorService extends Service {
         HttpURLConnection conn = null;
         try {
             String encodedId = URLEncoder.encode(deviceId, "UTF-8");
-            String endpoint = SERVER_BASE_URL + "/api/devices/" + encodedId + "/messages?limit=5";
+            String endpoint = FIRESTORE_BASE_URL + "/devices/" + encodedId + ":runQuery";
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
+            conn.setRequestMethod("POST");
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(4500);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+
+            JSONObject structuredQuery = new JSONObject();
+            structuredQuery.put("from", new JSONArray().put(new JSONObject().put("collectionId", "messages")));
+            structuredQuery.put("orderBy", new JSONArray().put(
+                new JSONObject()
+                    .put("field", new JSONObject().put("fieldPath", "createdAt"))
+                    .put("direction", "DESCENDING")
+            ));
+            structuredQuery.put("limit", 5);
+
+            JSONObject queryPayload = new JSONObject();
+            queryPayload.put("structuredQuery", structuredQuery);
+
+            byte[] body = queryPayload.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+            }
 
             if (conn.getResponseCode() != 200) return;
 
@@ -374,10 +447,7 @@ public class CallMonitorService extends Service {
                 }
             }
 
-            JSONObject root = new JSONObject(sb.toString());
-            JSONArray results = root.optJSONArray("messages");
-            if (results == null) return;
-
+            JSONArray results = new JSONArray(sb.toString());
             Set<String> seenIds = loadSeenMessageIds(prefs);
             boolean baselineReady = prefs.getBoolean(KEY_MSG_BASELINE_READY, false);
             long nowMs = System.currentTimeMillis();
@@ -386,15 +456,19 @@ public class CallMonitorService extends Service {
             List<String> newPreviews = new ArrayList<>();
             List<String> allValidIds = new ArrayList<>();
 
-            for (int i = 0; i < results.length(); i++) {
-                JSONObject msg = results.optJSONObject(i);
-                if (msg == null) continue;
+            for (int i = results.length() - 1; i >= 0; i--) {
+                JSONObject item = results.optJSONObject(i);
+                if (item == null) continue;
+                JSONObject docObj = item.optJSONObject("document");
+                if (docObj == null) continue;
+                JSONObject fields = docObj.optJSONObject("fields");
+                if (fields == null) continue;
 
-                String sender = msg.optString("sender", "");
-                String status = msg.optString("status", "");
+                String sender = optFirestoreString(fields, "sender", "");
+                String status = optFirestoreString(fields, "status", "");
                 if (!"web".equals(sender) || !"sent".equals(status)) continue;
 
-                String messageId = msg.optString("messageId", "");
+                String messageId = optFirestoreString(fields, "messageId", "");
                 if (messageId.isEmpty()) continue;
                 allValidIds.add(messageId);
 
@@ -402,16 +476,16 @@ public class CallMonitorService extends Service {
                     continue;
                 }
 
-                long msgMs = msg.optLong("createdAtMs", 0L);
+                long msgMs = optFirestoreTimestampMs(fields, "createdAt");
                 if (!baselineReady) {
                     if (msgMs <= 0 || (nowMs - msgMs) > 120_000L) {
                         continue;
                     }
                 }
 
-                String kind = msg.optString("kind", "text");
-                String text = msg.optString("text", "");
-                String fileName = msg.optString("fileName", "");
+                String kind = optFirestoreString(fields, "kind", "text");
+                String text = optFirestoreString(fields, "text", "");
+                String fileName = optFirestoreString(fields, "fileName", "");
                 String preview;
                 if (!text.isEmpty()) {
                     preview = text.length() > 140 ? text.substring(0, 140) + "..." : text;

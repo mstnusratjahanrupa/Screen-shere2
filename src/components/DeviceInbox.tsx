@@ -193,7 +193,7 @@ function VideoAttachmentPlayer({
           ref={videoRef}
           controls
           playsInline
-          preload="metadata"
+          preload="auto"
           onError={() => setPlaybackUnsupported(true)}
           className="max-h-72 w-full max-w-[280px] sm:max-w-[340px] rounded-xl bg-black"
         />
@@ -204,7 +204,7 @@ function VideoAttachmentPlayer({
           src={asset.url}
           controls
           playsInline
-          preload="metadata"
+          preload="auto"
           onError={() => setPlaybackUnsupported(true)}
           className="max-h-72 w-full max-w-[280px] sm:max-w-[340px] rounded-xl bg-black"
         />
@@ -570,7 +570,7 @@ export function DeviceInbox({
         const kind = classifyFileKind(file.name, file.type);
         if (kind !== 'image') {
           setErrorBanner(
-            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 50 MB.`,
+            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 15 MB.`,
           );
           continue;
         }
@@ -735,7 +735,7 @@ export function DeviceInbox({
         <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-blue-600/10 backdrop-blur-[2px] border-2 border-dashed border-blue-600">
           <div className="rounded-2xl bg-white px-6 py-4 text-center shadow-lg">
             <p className="text-sm font-semibold text-slate-900">Drop photo, video, or file to send</p>
-            <p className="mt-1 text-xs text-slate-500">Up to 50 MB per file</p>
+            <p className="mt-1 text-xs text-slate-500">Up to 15 MB per file</p>
           </div>
         </div>
       )}
@@ -759,7 +759,9 @@ export function DeviceInbox({
         ) : (
           messages.map((msg) => {
             const isMine = msg.sender === viewerRole;
-            const hasMedia = msg.kind !== 'text' && msg.chunkCount > 0;
+            const hasMedia =
+              msg.kind !== 'text' &&
+              (msg.chunkCount > 0 || Boolean(msg.streamUrl) || Boolean(msg.mediaId));
             const timeLabel = formatMessageTime(msg.createdAtMs);
 
             return (

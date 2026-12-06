@@ -1,5 +1,19 @@
-import { apiFetchJson, resolveApiUrl, uploadMediaStream } from './apiBase';
-import { subscribeRealtimeEvents } from './realtimeClient';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+  type Timestamp,
+} from 'firebase/firestore';
+import { db, OperationType, runFirestoreWrite } from './firebase';
 
 export type Unsubscribe = () => void;
 
@@ -29,7 +43,9 @@ export interface DeviceMessage {
 export const MAX_MESSAGE_TEXT_LENGTH = 4000;
 export const MAX_FILENAME_LENGTH = 255;
 export const MAX_MIMETYPE_LENGTH = 128;
-export const MAX_MEDIA_FILE_BYTES = 50 * 1024 * 1024;
+export const MAX_MEDIA_FILE_BYTES = 15 * 1024 * 1024;
+const CHUNK_RAW_BYTES = 270_000; // Divisible by 3 -> clean 360,000-char Base64 chunks (<= 400,000 rule limit)
+const MAX_CHUNKS = 80;
 
 export interface LoadedMediaAsset {
   url: string;
@@ -54,6 +70,43 @@ function truncateUtf8(input: string, maxBytes: number): string {
     used += len;
   }
   return out;
+}
+
+function generateId(): string {
+  return crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+}
+
+function timestampToMs(val: unknown): number {
+  if (!val) return 0;
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'object' && val !== null && 'toMillis' in val) {
+    try {
+      return (val as Timestamp).toMillis();
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const sliceSize = 8192;
+  for (let i = 0; i < bytes.length; i += sliceSize) {
+    const slice = bytes.subarray(i, Math.min(i + sliceSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 export function formatFileSize(bytes: number): string {
@@ -153,7 +206,7 @@ async function maybeOptimizeLargeImage(
   const isCompressibleImage =
     mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp';
 
-  if (!isCompressibleImage || file.size <= 350_000) {
+  if (!isCompressibleImage || file.size <= 200_000) {
     return { blob: file, fileName: file.name || 'file', mimeType: mime };
   }
 
@@ -167,7 +220,7 @@ async function maybeOptimizeLargeImage(
         el.src = objectUrl;
       });
 
-      const maxDim = 1440;
+      const maxDim = 1280;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const targetW = Math.max(1, Math.round(img.width * scale));
       const targetH = Math.max(1, Math.round(img.height * scale));
@@ -182,7 +235,7 @@ async function maybeOptimizeLargeImage(
       ctx.drawImage(img, 0, 0, targetW, targetH);
 
       const compressed = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.82),
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.78),
       );
       if (compressed && compressed.size > 0 && compressed.size < file.size) {
         const baseName = (file.name || 'photo').replace(/\.[^.]+$/, '');
@@ -202,63 +255,55 @@ async function maybeOptimizeLargeImage(
   return { blob: file, fileName: file.name || 'image', mimeType: mime };
 }
 
+function mapMessageDoc(
+  deviceId: string,
+  id: string,
+  raw: Record<string, unknown>,
+): DeviceMessage {
+  const createdMs = timestampToMs(raw.createdAt);
+  const updatedMs = timestampToMs(raw.updatedAt);
+  const fallbackMs = createdMs || updatedMs || Date.now();
+  return {
+    messageId: String(raw.messageId || id),
+    deviceId: String(raw.deviceId || deviceId),
+    sender: raw.sender === 'device' ? 'device' : 'web',
+    kind: (raw.kind as DeviceMessageKind) || 'text',
+    status: raw.status === 'uploading' ? 'uploading' : 'sent',
+    text: String(raw.text || ''),
+    fileName: String(raw.fileName || ''),
+    mimeType: String(raw.mimeType || ''),
+    fileSize: typeof raw.fileSize === 'number' ? raw.fileSize : 0,
+    chunkCount: typeof raw.chunkCount === 'number' ? raw.chunkCount : 0,
+    createdAtMs: createdMs || fallbackMs,
+    updatedAtMs: updatedMs || fallbackMs,
+  };
+}
+
 function subscribeDeviceMessagesWithLimit(
   deviceId: string,
   limitCount: number,
   onUpdate: (messages: DeviceMessage[]) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  let cancelled = false;
-  let fetching = false;
-  let dirty = false;
-
-  const refresh = async () => {
-    if (cancelled) return;
-    if (fetching) {
-      dirty = true;
-      return;
-    }
-    fetching = true;
-    try {
-      const data = await apiFetchJson<{ messages: DeviceMessage[] }>(
-        `/api/devices/${encodeURIComponent(deviceId)}/messages?limit=${limitCount}`,
-      );
-      if (!cancelled) {
-        onUpdate(Array.isArray(data.messages) ? data.messages : []);
-      }
-    } catch (err) {
-      if (!cancelled) {
-        onError?.(err);
-      }
-    } finally {
-      fetching = false;
-      if (dirty && !cancelled) {
-        dirty = false;
-        void refresh();
-      }
-    }
-  };
-
-  void refresh();
-
-  const unsubWs = subscribeRealtimeEvents(
-    (evt) => {
-      if (
-        evt.type === 'messages:changed' &&
-        (!evt.deviceId || evt.deviceId === deviceId)
-      ) {
-        void refresh();
-      }
-    },
-    () => {
-      void refresh();
-    },
+  const cleanId = deviceId.trim();
+  const q = query(
+    collection(db, 'devices', cleanId, 'messages'),
+    orderBy('createdAt', 'desc'),
+    limit(limitCount),
   );
 
-  return () => {
-    cancelled = true;
-    unsubWs();
-  };
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapMessageDoc(cleanId, d.id, d.data() as Record<string, unknown>))
+        .reverse();
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    },
+  );
 }
 
 export function subscribeDeviceMessages(
@@ -281,25 +326,35 @@ export async function sendDeviceTextMessage(
   deviceId: string,
   sender: DeviceMessageSender,
   rawText: string,
-  senderDeviceName?: string,
+  _senderDeviceName?: string,
 ): Promise<string> {
   const trimmed = truncateUtf8(rawText.trim(), MAX_MESSAGE_TEXT_LENGTH);
   if (!trimmed) {
     throw new Error('Message text cannot be empty.');
   }
 
-  const res = await apiFetchJson<{ message: DeviceMessage }>(
-    `/api/devices/${encodeURIComponent(deviceId)}/messages/text`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        sender,
-        text: trimmed,
-        senderDeviceName,
-      }),
-    },
+  const cleanDeviceId = deviceId.trim();
+  const messageId = generateId();
+  const path = `devices/${cleanDeviceId}/messages/${messageId}`;
+  const msgRef = doc(db, 'devices', cleanDeviceId, 'messages', messageId);
+
+  await runFirestoreWrite(
+    setDoc(msgRef, {
+      messageId,
+      deviceId: cleanDeviceId,
+      sender,
+      kind: 'text',
+      status: 'sent',
+      text: trimmed,
+      chunkCount: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+    OperationType.CREATE,
+    path,
   );
-  return res.message.messageId;
+
+  return messageId;
 }
 
 export async function sendDeviceMediaMessage(
@@ -308,7 +363,7 @@ export async function sendDeviceMediaMessage(
   file: File,
   rawCaption?: string,
   onProgress?: (percent: number) => void,
-  senderDeviceName?: string,
+  _senderDeviceName?: string,
 ): Promise<string> {
   const prepared = await maybeOptimizeLargeImage(file);
   if (prepared.blob.size <= 0) {
@@ -316,76 +371,165 @@ export async function sendDeviceMediaMessage(
   }
   if (prepared.blob.size > MAX_MEDIA_FILE_BYTES) {
     throw new Error(
-      `File is too large (${formatFileSize(prepared.blob.size)}). Maximum allowed size is 50 MB.`,
+      `File is too large (${formatFileSize(prepared.blob.size)}). Maximum allowed size is 15 MB.`,
     );
   }
 
+  const buffer = await prepared.blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const headSlice = bytes.subarray(0, Math.min(512, bytes.length));
+  const container: MediaContainerFormat = isMpegTsBytes(headSlice) ? 'mpegts' : 'standard';
+
   const safeFileName =
     truncateUtf8((prepared.fileName || 'attachment').trim(), MAX_FILENAME_LENGTH) || 'attachment';
+  const normalizedMime = normalizeMediaMimeType(
+    safeFileName,
+    prepared.mimeType || 'application/octet-stream',
+    container,
+  );
   const safeMimeType =
-    truncateUtf8((prepared.mimeType || 'application/octet-stream').trim(), MAX_MIMETYPE_LENGTH) ||
-    'application/octet-stream';
+    truncateUtf8(normalizedMime, MAX_MIMETYPE_LENGTH) || 'application/octet-stream';
+  const kind = container === 'mpegts' ? 'video' : classifyFileKind(safeFileName, safeMimeType);
   const caption = rawCaption ? truncateUtf8(rawCaption.trim(), MAX_MESSAGE_TEXT_LENGTH) : '';
+
+  const chunkCount = Math.ceil(bytes.length / CHUNK_RAW_BYTES);
+  if (chunkCount < 1 || chunkCount > MAX_CHUNKS) {
+    throw new Error('File exceeds maximum allowed chunk count (15 MB limit).');
+  }
+
+  const cleanDeviceId = deviceId.trim();
+  const messageId = generateId();
+  const msgPath = `devices/${cleanDeviceId}/messages/${messageId}`;
+  const msgRef = doc(db, 'devices', cleanDeviceId, 'messages', messageId);
 
   onProgress?.(5);
 
-  const uploaded = await uploadMediaStream(prepared.blob, {
-    deviceId,
+  const msgPayload: Record<string, unknown> = {
+    messageId,
+    deviceId: cleanDeviceId,
+    sender,
+    kind,
+    status: 'uploading',
     fileName: safeFileName,
     mimeType: safeMimeType,
-    onProgress,
-  });
+    fileSize: bytes.length,
+    chunkCount,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (caption) {
+    msgPayload.text = caption;
+  }
 
-  onProgress?.(96);
+  await runFirestoreWrite(setDoc(msgRef, msgPayload), OperationType.CREATE, msgPath);
 
-  const res = await apiFetchJson<{ message: DeviceMessage }>(
-    `/api/devices/${encodeURIComponent(deviceId)}/messages/media`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        sender,
-        mediaId: uploaded.mediaId,
-        text: caption,
-        senderDeviceName,
+  try {
+    const CHUNKS_PER_BATCH = 2;
+    for (let i = 0; i < chunkCount; i += CHUNKS_PER_BATCH) {
+      const batch = writeBatch(db);
+      const endIdx = Math.min(i + CHUNKS_PER_BATCH, chunkCount);
+      for (let idx = i; idx < endIdx; idx++) {
+        const start = idx * CHUNK_RAW_BYTES;
+        const end = Math.min(start + CHUNK_RAW_BYTES, bytes.length);
+        const chunkData = uint8ToBase64(bytes.subarray(start, end));
+        const chunkId = `chunk_${String(idx).padStart(4, '0')}`;
+        const chunkRef = doc(
+          db,
+          'devices',
+          cleanDeviceId,
+          'messages',
+          messageId,
+          'chunks',
+          chunkId,
+        );
+        batch.set(chunkRef, {
+          messageId,
+          chunkIndex: idx,
+          data: chunkData,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await runFirestoreWrite(
+        batch.commit(),
+        OperationType.WRITE,
+        `${msgPath}/chunks`,
+      );
+      const pct = Math.min(94, Math.max(10, Math.round((endIdx / chunkCount) * 84) + 10));
+      onProgress?.(pct);
+    }
+
+    await runFirestoreWrite(
+      updateDoc(msgRef, {
+        status: 'sent',
+        updatedAt: serverTimestamp(),
       }),
-    },
-  );
+      OperationType.UPDATE,
+      msgPath,
+    );
+  } catch (err) {
+    await deleteDoc(msgRef).catch(() => {});
+    throw err;
+  }
 
-  const cacheKey = `${deviceId}/${res.message.messageId}`;
-  mediaAssetCache.set(cacheKey, {
-    url: resolveApiUrl(uploaded.streamUrl),
-    container: uploaded.container,
-    mimeType: uploaded.mimeType,
+  const objectUrl = URL.createObjectURL(new Blob([bytes], { type: safeMimeType }));
+  mediaAssetCache.set(`${cleanDeviceId}/${messageId}`, {
+    url: objectUrl,
+    container,
+    mimeType: safeMimeType,
   });
 
   onProgress?.(100);
-  return res.message.messageId;
+  return messageId;
 }
 
 export async function loadMediaAsset(
   deviceId: string,
   message: DeviceMessage,
 ): Promise<LoadedMediaAsset> {
-  const cacheKey = `${deviceId}/${message.messageId}`;
+  const cleanDeviceId = deviceId.trim();
+  const cacheKey = `${cleanDeviceId}/${message.messageId}`;
   const cached = mediaAssetCache.get(cacheKey);
   if (cached) {
     return cached;
   }
 
-  const rawStreamPath =
-    message.streamUrl || (message.mediaId ? `/api/media/${message.mediaId}` : '');
-  if (!rawStreamPath) {
-    throw new Error('Stream URL is unavailable for this attachment.');
+  const chunksSnap = await getDocs(
+    query(
+      collection(db, 'devices', cleanDeviceId, 'messages', message.messageId, 'chunks'),
+      orderBy('chunkIndex', 'asc'),
+      limit(MAX_CHUNKS),
+    ),
+  );
+
+  if (chunksSnap.empty) {
+    throw new Error('Media chunks not found.');
   }
 
-  const container: MediaContainerFormat = message.container === 'mpegts' ? 'mpegts' : 'standard';
+  const orderedDocs = chunksSnap.docs
+    .map((d) => d.data() as { chunkIndex?: number; data?: string })
+    .filter((d) => typeof d.data === 'string' && d.data.length > 0)
+    .sort((a, b) => (a.chunkIndex ?? 0) - (b.chunkIndex ?? 0));
+
+  if (message.chunkCount > 0 && orderedDocs.length < message.chunkCount) {
+    throw new Error('Media attachment is incomplete.');
+  }
+
+  const decodedParts: Uint8Array<ArrayBuffer>[] = orderedDocs.map((c) => base64ToUint8(c.data!));
+  const firstPart = decodedParts[0];
+  const detectedTs = firstPart ? isMpegTsBytes(firstPart) : false;
+  const container: MediaContainerFormat =
+    message.container === 'mpegts' || detectedTs ? 'mpegts' : 'standard';
   const resolvedMime = normalizeMediaMimeType(
     message.fileName,
     message.mimeType,
     container,
   );
+
+  const blob = new Blob(decodedParts, { type: resolvedMime });
+  const objectUrl = URL.createObjectURL(blob);
   const asset: LoadedMediaAsset = {
-    url: resolveApiUrl(rawStreamPath),
+    url: objectUrl,
     container,
     mimeType: resolvedMime,
   };
@@ -402,12 +546,29 @@ export async function loadMediaObjectUrl(
 }
 
 export async function deleteDeviceMessage(deviceId: string, messageId: string): Promise<void> {
-  await apiFetchJson<{ deleted: boolean }>(
-    `/api/devices/${encodeURIComponent(deviceId)}/messages/${encodeURIComponent(messageId)}`,
-    { method: 'DELETE' },
+  const cleanDeviceId = deviceId.trim();
+  const chunksSnap = await getDocs(
+    query(
+      collection(db, 'devices', cleanDeviceId, 'messages', messageId, 'chunks'),
+      limit(100),
+    ),
   );
 
-  const cacheKey = `${deviceId}/${messageId}`;
+  const refs = [...chunksSnap.docs.map((d) => d.ref), doc(db, 'devices', cleanDeviceId, 'messages', messageId)];
+  const BATCH_SIZE = 350;
+  for (let i = 0; i < refs.length; i += BATCH_SIZE) {
+    const batch = writeBatch(db);
+    for (const ref of refs.slice(i, i + BATCH_SIZE)) {
+      batch.delete(ref);
+    }
+    await runFirestoreWrite(
+      batch.commit(),
+      OperationType.DELETE,
+      `devices/${cleanDeviceId}/messages/${messageId}`,
+    );
+  }
+
+  const cacheKey = `${cleanDeviceId}/${messageId}`;
   const cached = mediaAssetCache.get(cacheKey);
   if (cached?.url.startsWith('blob:')) {
     URL.revokeObjectURL(cached.url);
@@ -416,12 +577,40 @@ export async function deleteDeviceMessage(deviceId: string, messageId: string): 
 }
 
 export async function clearDeviceInbox(deviceId: string): Promise<void> {
-  await apiFetchJson<{ cleared: boolean }>(
-    `/api/devices/${encodeURIComponent(deviceId)}/messages`,
-    { method: 'DELETE' },
+  const cleanDeviceId = deviceId.trim();
+  const messagesSnap = await getDocs(
+    query(collection(db, 'devices', cleanDeviceId, 'messages'), limit(200)),
   );
+
+  const refs = [];
+  for (const msgDoc of messagesSnap.docs) {
+    const chunksSnap = await getDocs(
+      query(
+        collection(db, 'devices', cleanDeviceId, 'messages', msgDoc.id, 'chunks'),
+        limit(100),
+      ),
+    );
+    for (const chunkDoc of chunksSnap.docs) {
+      refs.push(chunkDoc.ref);
+    }
+    refs.push(msgDoc.ref);
+  }
+
+  const BATCH_SIZE = 350;
+  for (let i = 0; i < refs.length; i += BATCH_SIZE) {
+    const batch = writeBatch(db);
+    for (const ref of refs.slice(i, i + BATCH_SIZE)) {
+      batch.delete(ref);
+    }
+    await runFirestoreWrite(
+      batch.commit(),
+      OperationType.DELETE,
+      `devices/${cleanDeviceId}/messages`,
+    );
+  }
+
   for (const [key, cached] of mediaAssetCache.entries()) {
-    if (key.startsWith(`${deviceId}/`)) {
+    if (key.startsWith(`${cleanDeviceId}/`)) {
       if (cached.url.startsWith('blob:')) {
         URL.revokeObjectURL(cached.url);
       }
