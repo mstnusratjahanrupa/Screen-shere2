@@ -235,6 +235,106 @@
         }
       },
       "required": ["deviceId", "name", "scope", "callState", "createdAt", "updatedAt"]
+    },
+    "DeviceMessage": {
+      "title": "DeviceMessage",
+      "description": "Real-time inbox message or media attachment metadata exchanged between the website and a registered device.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique message identifier matching the document ID."
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent device ID."
+        },
+        "sender": {
+          "type": "string",
+          "enum": ["web", "device"],
+          "description": "Origin side of the message."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["text", "image", "video", "audio", "file"],
+          "description": "Message payload type."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["uploading", "sent"],
+          "description": "Delivery readiness state; media messages become 'sent' after all chunks are written."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Message text or optional media caption."
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Original filename for attached media or documents."
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "MIME content type of the attached media or file."
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Total byte size of the attached media or file."
+        },
+        "chunkCount": {
+          "type": "number",
+          "description": "Number of base64 chunks stored in the chunks subcollection (0 for text-only messages)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest message status update."
+        }
+      },
+      "required": ["messageId", "deviceId", "sender", "kind", "status", "chunkCount", "createdAt", "updatedAt"]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "Ordered base64 chunk for a DeviceMessage attachment stored under /devices/{deviceId}/messages/{messageId}/chunks.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent message ID."
+        },
+        "chunkIndex": {
+          "type": "number",
+          "description": "Zero-based sequential chunk index."
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400000,
+          "description": "Base64-encoded chunk slice."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was written."
+        }
+      },
+      "required": ["messageId", "chunkIndex", "data", "createdAt"]
     }
   },
   "firestore": {
@@ -253,6 +353,14 @@
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceProfile" },
       "description": "Per-phone device profiles and bidirectional call state indexed by unique deviceId."
+    },
+    "/devices/{deviceId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/DeviceMessage" },
+      "description": "Real-time inbox messages and media metadata for a specific device."
+    },
+    "/devices/{deviceId}/messages/{messageId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Ordered base64 media chunks belonging to a DeviceMessage attachment."
     },
     "/screen_rooms/{roomId}/viewers/{viewerId}": {
       "schema": { "$ref": "#/entities/RoomViewer" },

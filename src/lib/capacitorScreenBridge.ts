@@ -12,6 +12,12 @@ export interface NativeSharingState {
 interface ScreenSharePlugin {
   getOrCreateDeviceId(): Promise<{ deviceId: string }>;
   consumePendingCallAction(): Promise<{ action?: string; callId?: string }>;
+  consumePendingInboxOpen(): Promise<{ deviceId?: string }>;
+  saveMediaFile(options: {
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
+  }): Promise<{ saved: boolean; location: string }>;
   getSharingState(): Promise<NativeSharingState>;
   setMicMuted(options: { muted: boolean }): Promise<{ micMuted: boolean }>;
   ensureAudioPermission(): Promise<{ granted: boolean }>;
@@ -33,6 +39,10 @@ interface ScreenSharePlugin {
   addListener(
     eventName: 'nativeCallAction',
     listenerFunc: (data: { action: string; callId: string }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'nativeInboxOpen',
+    listenerFunc: (data: { deviceId: string }) => void,
   ): Promise<PluginListenerHandle>;
 }
 
@@ -105,6 +115,50 @@ export async function subscribeNativeCallAction(
   return async () => {
     await handle.remove().catch(() => {});
   };
+}
+
+export async function consumePendingNativeInboxOpen(): Promise<{ deviceId?: string }> {
+  if (!isNativeAndroidCapacitor()) return {};
+  try {
+    return await ScreenShare.consumePendingInboxOpen();
+  } catch {
+    return {};
+  }
+}
+
+export async function subscribeNativeInboxOpen(
+  onOpen: (data: { deviceId: string }) => void,
+): Promise<() => Promise<void>> {
+  if (!isNativeAndroidCapacitor()) return async () => {};
+  const handle = await ScreenShare.addListener('nativeInboxOpen', onOpen);
+  return async () => {
+    await handle.remove().catch(() => {});
+  };
+}
+
+export async function saveNativeMediaFile(
+  blobUrl: string,
+  fileName: string,
+  mimeType: string,
+): Promise<{ saved: boolean; location?: string }> {
+  if (!isNativeAndroidCapacitor()) {
+    return { saved: false };
+  }
+  const response = await fetch(blobUrl);
+  const buffer = await response.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const sliceSize = 8192;
+  for (let i = 0; i < bytes.length; i += sliceSize) {
+    const chunk = bytes.subarray(i, Math.min(i + sliceSize, bytes.length));
+    binary += String.fromCharCode(...chunk);
+  }
+  const base64Data = btoa(binary);
+  return await ScreenShare.saveMediaFile({
+    fileName: fileName || 'attachment',
+    mimeType: mimeType || 'application/octet-stream',
+    base64Data,
+  });
 }
 
 export async function ensureNativeAudioPermission(): Promise<boolean> {

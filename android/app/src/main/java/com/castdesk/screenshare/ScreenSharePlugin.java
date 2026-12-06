@@ -2,6 +2,8 @@ package com.castdesk.screenshare;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -10,6 +12,9 @@ import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
 
@@ -23,6 +28,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.security.SecureRandom;
 import java.util.concurrent.Executors;
 
@@ -46,6 +54,7 @@ public class ScreenSharePlugin extends Plugin {
     private Ringtone activeRingtone;
     private String pendingCallAction = null;
     private String pendingCallId = null;
+    private String pendingInboxDeviceId = null;
     private String pendingStartMode = "calling_web";
     private String pendingStartCallId = "";
 
@@ -95,6 +104,25 @@ public class ScreenSharePlugin extends Plugin {
                 pendingCallId = callId != null ? callId : "";
             }
         }
+
+        boolean openInbox = intent.getBooleanExtra(CallMonitorService.EXTRA_OPEN_INBOX, false);
+        if (openInbox) {
+            String inboxDeviceId = intent.getStringExtra(CallMonitorService.EXTRA_INBOX_DEVICE_ID);
+            intent.removeExtra(CallMonitorService.EXTRA_OPEN_INBOX);
+            intent.removeExtra(CallMonitorService.EXTRA_INBOX_DEVICE_ID);
+            CallMonitorService.clearMessageNotifications(getContext());
+
+            String resolvedId = (inboxDeviceId != null && !inboxDeviceId.isEmpty())
+                ? inboxDeviceId
+                : ensureLocalDeviceId();
+            if (notify) {
+                JSObject payload = new JSObject();
+                payload.put("deviceId", resolvedId);
+                notifyListeners("nativeInboxOpen", payload);
+            } else {
+                pendingInboxDeviceId = resolvedId;
+            }
+        }
     }
 
     @Override
@@ -108,6 +136,7 @@ public class ScreenSharePlugin extends Plugin {
         super.handleOnResume();
         CallMonitorService.setAppInForeground(true);
         CallMonitorService.stopIncomingNotificationAndRing(getContext());
+        CallMonitorService.clearMessageNotifications(getContext());
         emitSharingState(
             ScreenShareService.isCapturing(),
             ScreenShareService.getActiveCallPhase(),
@@ -158,6 +187,79 @@ public class ScreenSharePlugin extends Plugin {
             pendingCallId = null;
         }
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void consumePendingInboxOpen(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (pendingInboxDeviceId != null) {
+            ret.put("deviceId", pendingInboxDeviceId);
+            pendingInboxDeviceId = null;
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void saveMediaFile(PluginCall call) {
+        String rawName = call.getString("fileName", "download");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        String base64Data = call.getString("base64Data", "");
+
+        if (base64Data == null || base64Data.isEmpty()) {
+            call.reject("Missing file data");
+            return;
+        }
+
+        String safeName = (rawName == null || rawName.trim().isEmpty())
+            ? "attachment"
+            : rawName.replaceAll("[\\\\/:*?\"<>|]", "_");
+
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = getContext().getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType != null && !mimeType.isEmpty() ? mimeType : "application/octet-stream");
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Chat meet");
+                    Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) {
+                        call.reject("Could not create download entry");
+                        return;
+                    }
+                    try (OutputStream os = resolver.openOutputStream(uri)) {
+                        if (os == null) {
+                            call.reject("Could not open download stream");
+                            return;
+                        }
+                        os.write(bytes);
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("saved", true);
+                    ret.put("location", "Downloads/Chat meet/" + safeName);
+                    call.resolve(ret);
+                } else {
+                    File dir = new File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "Chat meet"
+                    );
+                    if (!dir.exists()) {
+                        dir.mkdirs();
+                    }
+                    File outFile = new File(dir, safeName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("saved", true);
+                    ret.put("location", outFile.getAbsolutePath());
+                    call.resolve(ret);
+                }
+            } catch (Throwable err) {
+                call.reject("Save failed: " + err.getMessage());
+            }
+        });
     }
 
     @PluginMethod

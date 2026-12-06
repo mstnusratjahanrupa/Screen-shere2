@@ -2,7 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, type Plugin} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
@@ -46,6 +46,7 @@ export default defineConfig(() => {
         },
         workbox: {
           navigateFallback: null,
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           runtimeCaching: [
             {
@@ -98,6 +99,28 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'disable-hmr-websocket',
+        apply: 'serve',
+        enforce: 'post',
+        transform(code: string, id: string) {
+          const normalizedId = id.replace(/\\/g, '/');
+          if (!normalizedId.endsWith('/vite/dist/client/client.mjs')) {
+            return null;
+          }
+          const startMarker = 'const transport = normalizeModuleRunnerTransport(';
+          const endMarker = 'let willUnload = false;';
+          const startIdx = code.indexOf(startMarker);
+          const endIdx = code.indexOf(endMarker, startIdx);
+          if (startIdx === -1 || endIdx === -1) {
+            return null;
+          }
+          const noopTransport =
+            'const transport = normalizeModuleRunnerTransport({ async connect({ onMessage }) { onMessage({ type: "connected" }); }, async disconnect() {}, send() {} });\n';
+          const patched = code.slice(0, startIdx) + noopTransport + code.slice(endIdx);
+          return { code: patched, map: null };
+        },
+      } satisfies Plugin,
     ],
     build: {
       rollupOptions: {
@@ -113,8 +136,9 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      hmr: false as const,
+      ws: false as const,
+      watch: null,
     },
   };
 });

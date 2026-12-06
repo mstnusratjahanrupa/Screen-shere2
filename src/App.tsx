@@ -1,18 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  ChevronRight,
+  Copy,
   Maximize2,
+  MessageCircle,
   Mic,
   MicOff,
   Phone,
   PhoneCall,
   PhoneOff,
+  Search,
+  Trash2,
   Video,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { DeviceInbox } from './components/DeviceInbox';
 import profileAvatar from './assets/images/profile_avatar_1796412221580.jpg';
 import {
   consumePendingNativeCallAction,
+  consumePendingNativeInboxOpen,
   ensureNativeAudioPermission,
   getNativeSharingState,
   getOrCreateAppDeviceId,
@@ -23,10 +31,12 @@ import {
   stopNativeRingtone,
   stopNativeScreenShareSession,
   subscribeNativeCallAction,
+  subscribeNativeInboxOpen,
   subscribeNativeSharingEvents,
 } from './lib/capacitorScreenBridge';
 import {
   connectFirestoreViewer,
+  deleteDeviceProfile,
   generatePeerId,
   registerDeviceProfile,
   startFirestoreBroadcast,
@@ -37,6 +47,7 @@ import {
   type DeviceProfile,
   type ViewerConnection,
 } from './lib/firebaseWebRtc';
+import { subscribeDeviceMessages, type DeviceMessage } from './lib/deviceInbox';
 import {
   createModulatedMicStream,
   createNaturalMicStream,
@@ -355,6 +366,17 @@ function HeadlessBroadcasterApp() {
 
 function AndroidPresenterApp() {
   const [deviceId, setDeviceId] = useState<string>('');
+  const [profileReady, setProfileReady] = useState(false);
+  const [inboxDeviceId, setInboxDeviceId] = useState<string | null>(null);
+  const [targetIdInput, setTargetIdInput] = useState('');
+  const [targetConnectError, setTargetConnectError] = useState<string | null>(null);
+  const [allDevices, setAllDevices] = useState<DeviceProfile[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [latestWebMessage, setLatestWebMessage] = useState<DeviceMessage | null>(null);
+  const [copiedId, setCopiedId] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingDeviceId, setDeletingDeviceId] = useState<string | null>(null);
+  const [ownProfileDeleted, setOwnProfileDeleted] = useState(false);
   const [sharingActive, setSharingActive] = useState(false);
   const [callPhase, setCallPhase] = useState<'calling_web' | 'live'>('calling_web');
   const [micMuted, setMicMuted] = useState(false);
@@ -452,7 +474,9 @@ function AndroidPresenterApp() {
   useEffect(() => {
     let active = true;
     let unsubProfile: (() => void) | null = null;
+    let unsubAllDevices: (() => void) | null = null;
     let unsubNativeAction: (() => Promise<void>) | null = null;
+    let unsubNativeInbox: (() => Promise<void>) | null = null;
     let unsubSharingEvents: (() => Promise<void>) | null = null;
 
     const init = async () => {
@@ -466,6 +490,9 @@ function AndroidPresenterApp() {
         setHasMic(micGranted);
       }
       await registerDeviceProfile(id, PROFILE_NAME).catch(() => {});
+      if (active) {
+        setProfileReady(true);
+      }
 
       const initialNativeState = await getNativeSharingState();
       if (!active) return;
@@ -498,11 +525,29 @@ function AndroidPresenterApp() {
         void handleAcceptIncomingCall(pending.callId || undefined);
       }
 
+      const pendingInbox = await consumePendingNativeInboxOpen();
+      if (!active) return;
+      if (pendingInbox.deviceId) {
+        setInboxDeviceId(pendingInbox.deviceId);
+      }
+
       unsubNativeAction = await subscribeNativeCallAction((data) => {
         if (!active) return;
         if (data.action === 'accept') {
           void handleAcceptIncomingCall(data.callId || undefined);
         }
+      });
+
+      unsubNativeInbox = await subscribeNativeInboxOpen((data) => {
+        if (!active) return;
+        if (data.deviceId) {
+          setInboxDeviceId(data.deviceId);
+        }
+      });
+
+      unsubAllDevices = subscribeAllDevices((list) => {
+        if (!active) return;
+        setAllDevices(list);
       });
 
       unsubProfile = subscribeDeviceProfile(id, (profile) => {
@@ -530,8 +575,12 @@ function AndroidPresenterApp() {
     return () => {
       active = false;
       unsubProfile?.();
+      unsubAllDevices?.();
       if (unsubNativeAction) {
         void unsubNativeAction();
+      }
+      if (unsubNativeInbox) {
+        void unsubNativeInbox();
       }
       if (unsubSharingEvents) {
         void unsubSharingEvents();
@@ -547,6 +596,42 @@ function AndroidPresenterApp() {
     vid.volume = 0;
     vid.play().catch(() => {});
   }, [sharingActive, videoFallback]);
+
+  useEffect(() => {
+    if (!deviceId || !profileReady) return;
+    const seenKey = `chatmeet_last_seen_web_${deviceId}`;
+    const viewingOwnInbox = inboxDeviceId === deviceId;
+
+    const unsub = subscribeDeviceMessages(deviceId, (list) => {
+      const webMessages = list.filter((m) => m.sender === 'web' && m.status === 'sent');
+      const latestWeb = webMessages.length > 0 ? webMessages[webMessages.length - 1] : null;
+      setLatestWebMessage(latestWeb);
+      const latestWebMs = webMessages.reduce((max, m) => Math.max(max, m.createdAtMs), 0);
+
+      if (viewingOwnInbox) {
+        setUnreadCount(0);
+        if (latestWebMs > 0) {
+          try {
+            localStorage.setItem(seenKey, String(latestWebMs));
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        return;
+      }
+
+      let lastSeenMs = 0;
+      try {
+        lastSeenMs = Number(localStorage.getItem(seenKey) || '0');
+      } catch {
+        lastSeenMs = 0;
+      }
+
+      setUnreadCount(webMessages.filter((m) => m.createdAtMs > lastSeenMs).length);
+    });
+
+    return () => unsub();
+  }, [deviceId, inboxDeviceId, profileReady]);
 
   const toggleMic = useCallback(async () => {
     if (!hasMic) {
@@ -654,30 +739,337 @@ function AndroidPresenterApp() {
     );
   }
 
-  return (
-    <main className="min-h-[100dvh] bg-[#F7F8FA] flex flex-col items-center justify-center p-6 gap-6">
-      <div className="flex flex-col items-center gap-3">
-        <ProfileAvatar className="h-24 w-24" />
-        <h1 className="text-xl font-bold tracking-tight text-slate-900">{PROFILE_NAME}</h1>
-        {deviceId && (
-          <p className="text-xs font-mono font-medium text-slate-500">{deviceId}</p>
-        )}
-      </div>
+  const handleCopyDeviceId = () => {
+    if (!deviceId || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(deviceId).then(() => {
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1800);
+    }).catch(() => {});
+  };
 
-      <button
-        type="button"
-        onClick={() => void startCallAndShareScreen('calling_web')}
-        className="inline-flex min-h-[56px] items-center gap-3 rounded-2xl bg-blue-600 px-8 py-4 text-base font-semibold text-white shadow-sm hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
-      >
-        <Video className="h-5 w-5" />
-        <span>Video call</span>
-      </button>
+  const handleOpenTargetInbox = (rawId: string) => {
+    const candidate = rawId.trim().toUpperCase();
+    if (!candidate) {
+      setTargetConnectError('Enter a target device ID.');
+      return;
+    }
+    const matched = allDevices.find((d) => d.deviceId.toUpperCase() === candidate);
+    if (!matched) {
+      setTargetConnectError(`Device "${candidate}" is not registered yet.`);
+      return;
+    }
+    setTargetConnectError(null);
+    setTargetIdInput('');
+    setInboxDeviceId(matched.deviceId);
+  };
+
+  if (inboxDeviceId && deviceId) {
+    const activeTarget = allDevices.find((d) => d.deviceId === inboxDeviceId);
+    const isOwnInbox = inboxDeviceId === deviceId;
+
+    return (
+      <main className="h-[100dvh] w-full overflow-hidden">
+        <DeviceInbox
+          deviceId={inboxDeviceId}
+          deviceName={activeTarget?.name || PROFILE_NAME}
+          avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
+          viewerRole={isOwnInbox ? 'device' : 'web'}
+          onBack={() => setInboxDeviceId(null)}
+          headerActions={
+            isOwnInbox ? (
+              <button
+                type="button"
+                onClick={() => void startCallAndShareScreen('calling_web')}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Video className="h-4 w-4" />
+                <span>Video call</span>
+              </button>
+            ) : undefined
+          }
+        />
+      </main>
+    );
+  }
+
+  const otherDevices = allDevices.filter((d) => d.deviceId !== deviceId);
+  const latestPreviewText = latestWebMessage
+    ? latestWebMessage.text ||
+      (latestWebMessage.kind === 'image'
+        ? 'Photo attachment'
+        : latestWebMessage.kind === 'video'
+          ? 'Video attachment'
+          : latestWebMessage.kind === 'audio'
+            ? 'Audio attachment'
+            : latestWebMessage.fileName || 'File attachment')
+    : '';
+
+  const handleDeleteProfileFromApp = async (targetId: string) => {
+    if (deletingDeviceId) return;
+    setDeletingDeviceId(targetId);
+    setTargetConnectError(null);
+    try {
+      await deleteDeviceProfile(targetId);
+      setConfirmDeleteId(null);
+      if (inboxDeviceId === targetId) {
+        setInboxDeviceId(null);
+      }
+      if (targetId === deviceId) {
+        setOwnProfileDeleted(true);
+        setProfileReady(false);
+        setUnreadCount(0);
+        setLatestWebMessage(null);
+      }
+    } catch (err) {
+      setTargetConnectError(err instanceof Error ? err.message : 'Failed to delete profile.');
+    } finally {
+      setDeletingDeviceId(null);
+    }
+  };
+
+  const handleReconnectOwnProfile = async () => {
+    if (!deviceId) return;
+    await registerDeviceProfile(deviceId, PROFILE_NAME).catch(() => {});
+    setOwnProfileDeleted(false);
+    setProfileReady(true);
+  };
+
+  return (
+    <main className="min-h-[100dvh] bg-[#F7F8FA] px-4 py-6 sm:p-8 flex flex-col items-center">
+      <div className="w-full max-w-md space-y-5 my-auto">
+        {/* This Device Profile + Primary Controls */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs flex flex-col items-center text-center">
+          <ProfileAvatar className="h-20 w-20" />
+          <h1 className="mt-3 text-xl font-bold tracking-tight text-slate-900">{PROFILE_NAME}</h1>
+          {deviceId && (
+            <button
+              type="button"
+              onClick={handleCopyDeviceId}
+              className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-mono font-medium text-slate-700 hover:bg-slate-200 transition-colors cursor-pointer"
+            >
+              <span>{deviceId}</span>
+              {copiedId ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="h-3.5 w-3.5 text-slate-500" />
+              )}
+            </button>
+          )}
+
+          {ownProfileDeleted ? (
+            <div className="mt-5 w-full space-y-3">
+              <p className="text-xs font-medium text-slate-500">
+                This device profile and its inbox messages have been deleted.
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleReconnectOwnProfile()}
+                className="inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer"
+              >
+                Reconnect Profile
+              </button>
+            </div>
+          ) : (
+            <>
+              {latestPreviewText && (
+                <button
+                  type="button"
+                  onClick={() => deviceId && setInboxDeviceId(deviceId)}
+                  className="mt-4 w-full rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-left hover:bg-blue-50 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
+                      {unreadCount > 0 ? `${unreadCount} new message` : 'Latest message'}
+                    </span>
+                    <ChevronRight className="h-4 w-4 text-blue-600 shrink-0" />
+                  </div>
+                  <p className="mt-0.5 truncate text-sm font-medium text-slate-900">
+                    {latestPreviewText}
+                  </p>
+                </button>
+              )}
+
+              <div className="mt-5 grid grid-cols-2 gap-3 w-full">
+                <button
+                  type="button"
+                  onClick={() => void startCallAndShareScreen('calling_web')}
+                  className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Video className="h-4 w-4" />
+                  <span>Video call</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => deviceId && setInboxDeviceId(deviceId)}
+                  disabled={!deviceId}
+                  className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-900 shadow-xs hover:bg-slate-50 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <MessageCircle className="h-4 w-4 text-blue-600" />
+                  <span>Inbox</span>
+                  {unreadCount > 0 && (
+                    <span className="text-xs font-bold tabular-nums text-blue-600">
+                      ({unreadCount})
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {deviceId && (
+                <div className="mt-3 w-full">
+                  {confirmDeleteId === deviceId ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                      <span className="font-medium text-left">Delete my profile &amp; messages?</span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          disabled={deletingDeviceId === deviceId}
+                          className="rounded-lg bg-white px-2.5 py-1.5 font-medium text-slate-700 border border-slate-200 cursor-pointer"
+                        >
+                          No
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteProfileFromApp(deviceId)}
+                          disabled={deletingDeviceId === deviceId}
+                          className="rounded-lg bg-red-600 px-2.5 py-1.5 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          {deletingDeviceId === deviceId ? '...' : 'Delete'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(deviceId)}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-red-600 transition-colors cursor-pointer py-1"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete my profile</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+
+        {/* Connect to Target Device ID (Parity with Website) */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Connect by Device ID
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleOpenTargetInbox(targetIdInput);
+            }}
+            className="flex items-center gap-2"
+          >
+            <div className="relative flex-1 min-w-0">
+              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <input
+                type="text"
+                value={targetIdInput}
+                onChange={(e) => {
+                  setTargetIdInput(e.target.value);
+                  if (targetConnectError) setTargetConnectError(null);
+                }}
+                placeholder="CM-XXXXXXXX"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              className="min-h-[44px] rounded-xl bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Open
+            </button>
+          </form>
+
+          {targetConnectError && (
+            <p className="text-xs font-medium text-red-600">{targetConnectError}</p>
+          )}
+
+          {otherDevices.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <p className="text-xs font-semibold text-slate-500">
+                Other Profiles ({otherDevices.length})
+              </p>
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden">
+                {otherDevices.map((dev) => (
+                  <div key={dev.deviceId} className="bg-white">
+                    <div className="flex items-center gap-2 px-3 py-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setInboxDeviceId(dev.deviceId)}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left hover:opacity-85 transition-opacity cursor-pointer"
+                      >
+                        <ProfileAvatar className="h-10 w-10 border-2" />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-bold text-slate-900">{dev.name}</p>
+                          <p className="truncate text-xs font-mono text-slate-500">{dev.deviceId}</p>
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 shrink-0">
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          <span>Inbox</span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDeleteId((prev) => (prev === dev.deviceId ? null : dev.deviceId))
+                        }
+                        aria-label={`Delete ${dev.deviceId}`}
+                        className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {confirmDeleteId === dev.deviceId && (
+                      <div className="flex items-center justify-between gap-2 border-t border-red-100 bg-red-50 px-3 py-2 text-xs text-red-800">
+                        <span className="font-medium">Delete profile &amp; messages?</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            disabled={deletingDeviceId === dev.deviceId}
+                            className="rounded-lg bg-white px-2.5 py-1 font-medium text-slate-700 border border-slate-200 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteProfileFromApp(dev.deviceId)}
+                            disabled={deletingDeviceId === dev.deviceId}
+                            className="rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            {deletingDeviceId === dev.deviceId ? '...' : 'Delete'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
     </main>
   );
 }
 
 function PublicViewerApp() {
   const [devices, setDevices] = useState<DeviceProfile[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [targetIdInput, setTargetIdInput] = useState('');
+  const [targetConnectError, setTargetConnectError] = useState<string | null>(null);
+  const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
+  const [deletingDeviceId, setDeletingDeviceId] = useState<string | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isLive, setIsLive] = useState(false);
   const [muted, setMuted] = useState(true);
@@ -1061,65 +1453,265 @@ function PublicViewerApp() {
     );
   }
 
+  const renderDeviceCallButton = (device: DeviceProfile) => {
+    const isRinging = device.callState === 'ringing_device';
+    const isDeviceLive = device.callState === 'live' && Boolean(device.activeRoomId);
+
+    if (isRinging) {
+      return (
+        <button
+          type="button"
+          onClick={() => void handleCancelRing(device)}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <PhoneOff className="h-4 w-4" />
+          <span>Cancel</span>
+        </button>
+      );
+    }
+
+    if (isDeviceLive) {
+      return (
+        <button
+          type="button"
+          onClick={() => void handleAcceptDeviceCall(device)}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <Video className="h-4 w-4" />
+          <span>Join</span>
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => void handleCallDevice(device)}
+        className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+      >
+        <PhoneCall className="h-4 w-4" />
+        <span>Call</span>
+      </button>
+    );
+  };
+
+  const selectedDevice = selectedDeviceId
+    ? (devices.find((d) => d.deviceId === selectedDeviceId) ?? null)
+    : null;
+
+  if (selectedDevice) {
+    return (
+      <main className="flex h-[100dvh] w-full overflow-hidden bg-[#F7F8FA]">
+        {/* Desktop Profile Switcher Sidebar */}
+        <aside className="hidden lg:flex lg:w-80 xl:w-96 flex-col border-r border-slate-200 bg-white shrink-0">
+          <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-3.5">
+            <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              Chat meet
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedDeviceId(null)}
+              className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer whitespace-nowrap"
+            >
+              All profiles
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+            {devices.map((device) => {
+              const isSelected = device.deviceId === selectedDevice.deviceId;
+              return (
+                <button
+                  key={device.deviceId}
+                  type="button"
+                  onClick={() => setSelectedDeviceId(device.deviceId)}
+                  className={`flex w-full items-center gap-3 px-4 py-3.5 text-left transition-colors cursor-pointer ${
+                    isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <ProfileAvatar className="h-12 w-12 border-2" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-bold text-slate-900">{device.name}</p>
+                    <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
+                  </div>
+                  <ChevronRight
+                    className={`h-4 w-4 shrink-0 ${
+                      isSelected ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+
+        {/* Active Device Real-Time Inbox */}
+        <section className="flex-1 min-w-0 h-full">
+          <DeviceInbox
+            deviceId={selectedDevice.deviceId}
+            deviceName={selectedDevice.name}
+            avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
+            viewerRole="web"
+            onBack={() => setSelectedDeviceId(null)}
+            headerActions={renderDeviceCallButton(selectedDevice)}
+          />
+        </section>
+      </main>
+    );
+  }
+
   return (
-    <main className="min-h-[100dvh] bg-[#F7F8FA] flex items-center justify-center p-6">
-      <div className="w-full max-w-md space-y-3">
+    <main className="min-h-[100dvh] bg-[#F7F8FA] flex flex-col">
+      <header className="border-b border-slate-200 bg-white px-4 sm:px-8 py-4">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
+          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+            Chat meet
+          </span>
+          <span className="text-xs font-medium text-slate-500 tabular-nums">
+            {devices.length} {devices.length === 1 ? 'device' : 'devices'}
+          </span>
+        </div>
+      </header>
+
+      <div className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-8 py-6 sm:py-10 space-y-5">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const candidate = targetIdInput.trim().toUpperCase();
+            if (!candidate) {
+              setTargetConnectError('Enter a target device ID.');
+              return;
+            }
+            const matched = devices.find((d) => d.deviceId.toUpperCase() === candidate);
+            if (!matched) {
+              setTargetConnectError(`Device "${candidate}" is not registered yet.`);
+              return;
+            }
+            setTargetConnectError(null);
+            setTargetIdInput('');
+            setSelectedDeviceId(matched.deviceId);
+          }}
+          className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <input
+                type="text"
+                value={targetIdInput}
+                onChange={(e) => {
+                  setTargetIdInput(e.target.value);
+                  if (targetConnectError) setTargetConnectError(null);
+                }}
+                placeholder="Connect by target Device ID (e.g. CM-XXXXXXXX)"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              className="min-h-[44px] rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Open Inbox
+            </button>
+          </div>
+          {targetConnectError && (
+            <p className="mt-2 text-xs font-medium text-red-600">{targetConnectError}</p>
+          )}
+        </form>
+
         {devices.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center">
+          <div className="mx-auto max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center">
             <ProfileAvatar className="mx-auto h-16 w-16" />
             <p className="mt-4 text-sm font-medium text-slate-600">
               Open Chat meet on your phone to connect
             </p>
           </div>
         ) : (
-          devices.map((device) => {
-            const isRinging = device.callState === 'ringing_device';
-            const isDeviceLive = device.callState === 'live' && Boolean(device.activeRoomId);
-
-            return (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {devices.map((device) => (
               <div
                 key={device.deviceId}
-                className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+                className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs hover:border-blue-300 transition-colors space-y-3"
               >
-                <div className="flex min-w-0 items-center gap-3.5">
-                  <ProfileAvatar className="h-14 w-14 border-2" />
-                  <div className="min-w-0">
-                    <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
-                    <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
+                <div className="flex items-center justify-between gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDeviceId(device.deviceId)}
+                    className="flex min-w-0 flex-1 items-center gap-3.5 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                  >
+                    <ProfileAvatar className="h-14 w-14 border-2" />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
+                      <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
+                      <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600">
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        <span>Open inbox</span>
+                      </p>
+                    </div>
+                  </button>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderDeviceCallButton(device)}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmDeleteDeviceId((prev) =>
+                          prev === device.deviceId ? null : device.deviceId,
+                        )
+                      }
+                      aria-label={`Delete ${device.deviceId}`}
+                      title="Delete profile"
+                      className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
                   </div>
                 </div>
 
-                {isRinging ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleCancelRing(device)}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <PhoneOff className="h-4 w-4" />
-                    <span>Cancel</span>
-                  </button>
-                ) : isDeviceLive ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleAcceptDeviceCall(device)}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Video className="h-4 w-4" />
-                    <span>Join</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleCallDevice(device)}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <PhoneCall className="h-4 w-4" />
-                    <span>Call</span>
-                  </button>
+                {confirmDeleteDeviceId === device.deviceId && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                    <span className="font-medium">Delete profile and all messages?</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteDeviceId(null)}
+                        disabled={deletingDeviceId === device.deviceId}
+                        className="rounded-lg border border-red-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingDeviceId === device.deviceId}
+                        onClick={() => {
+                          if (deletingDeviceId) return;
+                          setDeletingDeviceId(device.deviceId);
+                          void deleteDeviceProfile(device.deviceId)
+                            .then(() => {
+                              setConfirmDeleteDeviceId(null);
+                              if (selectedDeviceId === device.deviceId) {
+                                setSelectedDeviceId(null);
+                              }
+                            })
+                            .catch((err) => {
+                              setTargetConnectError(
+                                err instanceof Error ? err.message : 'Failed to delete profile.',
+                              );
+                            })
+                            .finally(() => {
+                              setDeletingDeviceId(null);
+                            });
+                        }}
+                        className="rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        {deletingDeviceId === device.deviceId ? 'Deleting...' : 'Delete'}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
-            );
-          })
+            ))}
+          </div>
         )}
       </div>
     </main>

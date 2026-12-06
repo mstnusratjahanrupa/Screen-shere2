@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   limit,
@@ -12,6 +13,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { clearDeviceInbox } from './deviceInbox';
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -652,6 +654,16 @@ export async function updateDeviceCallState(
     await updateDoc(ref, payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteDeviceProfile(deviceId: string): Promise<void> {
+  await clearDeviceInbox(deviceId);
+  const path = `devices/${deviceId}`;
+  try {
+    await deleteDoc(doc(db, 'devices', deviceId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 

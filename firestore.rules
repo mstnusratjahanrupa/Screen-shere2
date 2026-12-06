@@ -207,6 +207,59 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidDeviceMessage(data, deviceId, messageId) {
+      return data.keys().hasAll(['messageId', 'deviceId', 'sender', 'kind', 'status', 'chunkCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['messageId', 'deviceId', 'sender', 'kind', 'status', 'text', 'fileName', 'mimeType', 'fileSize', 'chunkCount', 'createdAt', 'updatedAt'])
+        && data.messageId is string
+        && data.messageId == messageId
+        && isValidPeerId(data.messageId)
+        && data.deviceId is string
+        && data.deviceId == deviceId
+        && isValidPeerId(data.deviceId)
+        && data.sender is string
+        && data.sender in ['web', 'device']
+        && data.kind is string
+        && data.kind in ['text', 'image', 'video', 'audio', 'file']
+        && data.status is string
+        && data.status in ['uploading', 'sent']
+        && (!('text' in data) || (data.text is string && data.text.size() <= 4000))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 255))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 128))
+        && (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 15728640))
+        && data.chunkCount is int
+        && data.chunkCount >= 0
+        && data.chunkCount <= 80
+        && (data.kind != 'text' || ('text' in data && data.text.size() >= 1 && data.chunkCount == 0))
+        && (data.kind == 'text' || (data.chunkCount >= 1 && 'fileName' in data && data.fileName.size() >= 1 && 'mimeType' in data && data.mimeType.size() >= 1))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidMediaChunk(data, messageId) {
+      return data.keys().hasAll(['messageId', 'chunkIndex', 'data', 'createdAt'])
+        && data.keys().hasOnly(['messageId', 'chunkIndex', 'data', 'createdAt'])
+        && data.messageId is string
+        && data.messageId == messageId
+        && isValidPeerId(data.messageId)
+        && data.chunkIndex is int
+        && data.chunkIndex >= 0
+        && data.chunkIndex < 80
+        && data.data is string
+        && data.data.size() >= 1
+        && data.data.size() <= 400000
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    function deviceExists(deviceId) {
+      return exists(/databases/$(database)/documents/devices/$(deviceId));
+    }
+
+    function deviceMessageExists(deviceId, messageId) {
+      return exists(/databases/$(database)/documents/devices/$(deviceId)/messages/$(messageId));
+    }
+
     match /devices/{deviceId} {
       allow get: if isValidPeerId(deviceId);
       allow list: if resource.data.scope == 'chatmeet';
@@ -219,7 +272,45 @@ service cloud.firestore {
         && incoming().scope == existing().scope
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'callState', 'activeRoomId', 'callId', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isValidPeerId(deviceId);
+
+      match /messages/{messageId} {
+        allow get: if isValidPeerId(deviceId) && isValidPeerId(messageId);
+        allow list: if isValidPeerId(deviceId) && deviceExists(deviceId);
+        allow create: if isValidPeerId(deviceId)
+          && isValidPeerId(messageId)
+          && isValidDeviceMessage(incoming(), deviceId, messageId)
+          && incoming().createdAt == request.time
+          && deviceExists(deviceId);
+        allow update: if isValidPeerId(deviceId)
+          && isValidPeerId(messageId)
+          && existing().status == 'uploading'
+          && isValidDeviceMessage(incoming(), deviceId, messageId)
+          && incoming().status == 'sent'
+          && incoming().messageId == existing().messageId
+          && incoming().deviceId == existing().deviceId
+          && incoming().sender == existing().sender
+          && incoming().kind == existing().kind
+          && incoming().chunkCount == existing().chunkCount
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && deviceExists(deviceId);
+        allow delete: if isValidPeerId(deviceId) && isValidPeerId(messageId);
+
+        match /chunks/{chunkId} {
+          allow get: if isValidPeerId(deviceId) && isValidPeerId(messageId) && isValidPeerId(chunkId);
+          allow list: if isValidPeerId(deviceId)
+            && isValidPeerId(messageId)
+            && deviceMessageExists(deviceId, messageId);
+          allow create: if isValidPeerId(deviceId)
+            && isValidPeerId(messageId)
+            && isValidPeerId(chunkId)
+            && isValidMediaChunk(incoming(), messageId)
+            && deviceMessageExists(deviceId, messageId);
+          allow update: if false;
+          allow delete: if isValidPeerId(deviceId) && isValidPeerId(messageId) && isValidPeerId(chunkId);
+        }
+      }
     }
 
     match /active_broadcast/{docId} {
