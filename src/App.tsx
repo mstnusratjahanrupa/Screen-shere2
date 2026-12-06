@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   Check,
   ChevronRight,
+  Compass,
   Copy,
   Maximize2,
   MessageCircle,
@@ -12,16 +14,25 @@ import {
   PhoneOff,
   Search,
   Trash2,
+  User,
   Video,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { DeviceInbox } from './components/DeviceInbox';
+import { SmsToastBanner } from './components/SmsToastBanner';
 import profileAvatar from './assets/images/profile_avatar_1796412221580.jpg';
+import {
+  DISCOVER_PERSONAS,
+  type DiscoverFeedTab,
+  type DiscoverPersona,
+} from './lib/discoverProfiles';
 import {
   consumePendingNativeCallAction,
   consumePendingNativeInboxOpen,
   ensureNativeAudioPermission,
+  ensureNativeNotificationPermission,
   getNativeSharingState,
   getOrCreateAppDeviceId,
   isNativeAndroidCapacitor,
@@ -33,6 +44,7 @@ import {
   subscribeNativeCallAction,
   subscribeNativeInboxOpen,
   subscribeNativeSharingEvents,
+  syncNativeSeenMessageIds,
 } from './lib/capacitorScreenBridge';
 import {
   connectFirestoreViewer,
@@ -47,12 +59,24 @@ import {
   type DeviceProfile,
   type ViewerConnection,
 } from './lib/firebaseWebRtc';
-import { subscribeDeviceMessages, type DeviceMessage } from './lib/deviceInbox';
+import {
+  subscribeDeviceMessages,
+  subscribeLatestDeviceMessages,
+  type DeviceMessage,
+} from './lib/deviceInbox';
+import {
+  formatSmsPreview,
+  initAudioUnlock,
+  playMessageNotificationSound,
+  requestBrowserNotificationPermission,
+  showBrowserSmsNotification,
+} from './lib/smsNotifier';
 import {
   createModulatedMicStream,
   createNaturalMicStream,
   type ModulatedMicSession,
 } from './lib/voiceChanger';
+import { FIRESTORE_QUOTA_MESSAGE, isFirestoreQuotaError } from './lib/firebase';
 
 const PROFILE_NAME = 'Israt Jahan';
 
@@ -96,14 +120,23 @@ function RemoteAudioPlayer({ stream }: { stream: MediaStream }) {
   return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
 }
 
-function ProfileAvatar({ className = 'h-24 w-24' }: { className?: string }) {
+function ProfileAvatar({
+  className = 'h-24 w-24',
+  src = './my-logo.jpg',
+  alt = PROFILE_NAME,
+}: {
+  className?: string;
+  src?: string;
+  alt?: string;
+}) {
   return (
     <div
       className={`${className} overflow-hidden rounded-full border-4 border-white bg-white shadow-md shrink-0`}
     >
       <img
-        src="./my-logo.jpg"
-        alt={PROFILE_NAME}
+        src={src}
+        alt={alt}
+        referrerPolicy="no-referrer"
         onError={(e) => {
           if (e.currentTarget.dataset.fallbackApplied) return;
           e.currentTarget.dataset.fallbackApplied = '1';
@@ -112,6 +145,39 @@ function ProfileAvatar({ className = 'h-24 w-24' }: { className?: string }) {
         className="h-full w-full object-cover"
       />
     </div>
+  );
+}
+
+function PersonaPortraitImage({
+  src,
+  alt,
+  className = '',
+}: {
+  src: string;
+  alt: string;
+  className?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  if (failed) {
+    return (
+      <div
+        className={`${className} flex flex-col items-center justify-center bg-gradient-to-br from-slate-800 via-slate-700 to-slate-900 text-white p-4 text-center`}
+      >
+        <User className="h-10 w-10 text-white/75" />
+        <span className="mt-2 truncate max-w-full text-sm font-semibold">{alt}</span>
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className={className}
+    />
   );
 }
 
@@ -367,15 +433,14 @@ function HeadlessBroadcasterApp() {
 function AndroidPresenterApp() {
   const [deviceId, setDeviceId] = useState<string>('');
   const [profileReady, setProfileReady] = useState(false);
-  const [inboxDeviceId, setInboxDeviceId] = useState<string | null>(null);
-  const [targetIdInput, setTargetIdInput] = useState('');
-  const [targetConnectError, setTargetConnectError] = useState<string | null>(null);
-  const [allDevices, setAllDevices] = useState<DeviceProfile[]>([]);
+  const [inboxOpen, setInboxOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [latestWebMessage, setLatestWebMessage] = useState<DeviceMessage | null>(null);
+  const [smsToast, setSmsToast] = useState<DeviceMessage | null>(null);
   const [copiedId, setCopiedId] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [deletingDeviceId, setDeletingDeviceId] = useState<string | null>(null);
+  const [confirmDeleteOwn, setConfirmDeleteOwn] = useState(false);
+  const [deletingOwnProfile, setDeletingOwnProfile] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [ownProfileDeleted, setOwnProfileDeleted] = useState(false);
   const [sharingActive, setSharingActive] = useState(false);
   const [callPhase, setCallPhase] = useState<'calling_web' | 'live'>('calling_web');
@@ -383,14 +448,35 @@ function AndroidPresenterApp() {
   const [hasMic, setHasMic] = useState(true);
   const [videoFallback, setVideoFallback] = useState(false);
   const [incomingCall, setIncomingCall] = useState<{ callId: string; name: string } | null>(null);
+  const [feedTab, setFeedTab] = useState<DiscoverFeedTab>('discover');
+  const [bottomTab, setBottomTab] = useState<'discover' | 'profile'>('discover');
+  const [activePersonaId, setActivePersonaId] = useState<string>(DISCOVER_PERSONAS[0].id);
+  const [sheetPersona, setSheetPersona] = useState<DiscoverPersona | null>(null);
 
   const callVideoRef = useRef<HTMLVideoElement | null>(null);
   const deviceIdRef = useRef<string>('');
   const sharingActiveRef = useRef(false);
+  const inboxOpenRef = useRef(false);
+  const appMsgBaselineReadyRef = useRef(false);
+  const notifiedWebMsgIdsRef = useRef<Set<string>>(new Set());
+  const appToastTimerRef = useRef<number | null>(null);
+  const sawRegisteredProfileRef = useRef(false);
+  const ownProfileDeletedRef = useRef(false);
 
   useEffect(() => {
     sharingActiveRef.current = sharingActive;
   }, [sharingActive]);
+
+  useEffect(() => {
+    ownProfileDeletedRef.current = ownProfileDeleted;
+  }, [ownProfileDeleted]);
+
+  useEffect(() => {
+    inboxOpenRef.current = inboxOpen;
+    if (inboxOpen) {
+      setSmsToast(null);
+    }
+  }, [inboxOpen]);
 
   const stopRingtoneFeedback = useCallback((dismissCallId?: string) => {
     void stopNativeRingtone(dismissCallId);
@@ -474,7 +560,6 @@ function AndroidPresenterApp() {
   useEffect(() => {
     let active = true;
     let unsubProfile: (() => void) | null = null;
-    let unsubAllDevices: (() => void) | null = null;
     let unsubNativeAction: (() => Promise<void>) | null = null;
     let unsubNativeInbox: (() => Promise<void>) | null = null;
     let unsubSharingEvents: (() => Promise<void>) | null = null;
@@ -489,10 +574,19 @@ function AndroidPresenterApp() {
       if (active) {
         setHasMic(micGranted);
       }
-      await registerDeviceProfile(id, PROFILE_NAME).catch(() => {});
-      if (active) {
-        setProfileReady(true);
-      }
+      await ensureNativeNotificationPermission().catch(() => false);
+      await registerDeviceProfile(id, PROFILE_NAME)
+        .then(() => {
+          sawRegisteredProfileRef.current = true;
+          if (active) {
+            setProfileReady(true);
+          }
+        })
+        .catch((err) => {
+          if (active && isFirestoreQuotaError(err)) {
+            setDeleteError(FIRESTORE_QUOTA_MESSAGE);
+          }
+        });
 
       const initialNativeState = await getNativeSharingState();
       if (!active) return;
@@ -528,7 +622,7 @@ function AndroidPresenterApp() {
       const pendingInbox = await consumePendingNativeInboxOpen();
       if (!active) return;
       if (pendingInbox.deviceId) {
-        setInboxDeviceId(pendingInbox.deviceId);
+        setInboxOpen(true);
       }
 
       unsubNativeAction = await subscribeNativeCallAction((data) => {
@@ -541,33 +635,52 @@ function AndroidPresenterApp() {
       unsubNativeInbox = await subscribeNativeInboxOpen((data) => {
         if (!active) return;
         if (data.deviceId) {
-          setInboxDeviceId(data.deviceId);
+          setInboxOpen(true);
         }
       });
 
-      unsubAllDevices = subscribeAllDevices((list) => {
-        if (!active) return;
-        setAllDevices(list);
-      });
-
-      unsubProfile = subscribeDeviceProfile(id, (profile) => {
-        if (!active || !profile) return;
-
-        if (profile.callState === 'ringing_device' && !sharingActiveRef.current) {
-          setIncomingCall({ callId: profile.callId || 'ring', name: profile.name });
-          void startNativeRingtone();
-          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-            navigator.vibrate([450, 250, 450, 250, 450]);
+      unsubProfile = subscribeDeviceProfile(
+        id,
+        (profile) => {
+          if (!active) return;
+          if (!profile) {
+            if (sawRegisteredProfileRef.current && !ownProfileDeletedRef.current) {
+              setOwnProfileDeleted(true);
+              setProfileReady(false);
+              setInboxOpen(false);
+              setUnreadCount(0);
+              setLatestWebMessage(null);
+            }
+            setIncomingCall(null);
+            stopRingtoneFeedback();
+            return;
           }
-        } else {
-          setIncomingCall(null);
-          stopRingtoneFeedback();
 
-          if (profile.callState === 'live' && sharingActiveRef.current) {
-            setCallPhase('live');
+          sawRegisteredProfileRef.current = true;
+          setOwnProfileDeleted(false);
+          setProfileReady(true);
+
+          if (profile.callState === 'ringing_device' && !sharingActiveRef.current) {
+            setIncomingCall({ callId: profile.callId || 'ring', name: profile.name });
+            void startNativeRingtone();
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+              navigator.vibrate([450, 250, 450, 250, 450]);
+            }
+          } else {
+            setIncomingCall(null);
+            stopRingtoneFeedback();
+
+            if (profile.callState === 'live' && sharingActiveRef.current) {
+              setCallPhase('live');
+            }
           }
-        }
-      });
+        },
+        (err) => {
+          if (active && isFirestoreQuotaError(err)) {
+            setDeleteError(FIRESTORE_QUOTA_MESSAGE);
+          }
+        },
+      );
     };
 
     void init();
@@ -575,7 +688,6 @@ function AndroidPresenterApp() {
     return () => {
       active = false;
       unsubProfile?.();
-      unsubAllDevices?.();
       if (unsubNativeAction) {
         void unsubNativeAction();
       }
@@ -600,7 +712,8 @@ function AndroidPresenterApp() {
   useEffect(() => {
     if (!deviceId || !profileReady) return;
     const seenKey = `chatmeet_last_seen_web_${deviceId}`;
-    const viewingOwnInbox = inboxDeviceId === deviceId;
+    appMsgBaselineReadyRef.current = false;
+    notifiedWebMsgIdsRef.current.clear();
 
     const unsub = subscribeDeviceMessages(deviceId, (list) => {
       const webMessages = list.filter((m) => m.sender === 'web' && m.status === 'sent');
@@ -608,7 +721,35 @@ function AndroidPresenterApp() {
       setLatestWebMessage(latestWeb);
       const latestWebMs = webMessages.reduce((max, m) => Math.max(max, m.createdAtMs), 0);
 
-      if (viewingOwnInbox) {
+      void syncNativeSeenMessageIds(webMessages.map((m) => m.messageId));
+
+      if (!appMsgBaselineReadyRef.current) {
+        appMsgBaselineReadyRef.current = true;
+        for (const m of webMessages) {
+          notifiedWebMsgIdsRef.current.add(m.messageId);
+        }
+      } else {
+        const freshMessages = webMessages.filter(
+          (m) => !notifiedWebMsgIdsRef.current.has(m.messageId),
+        );
+        for (const m of freshMessages) {
+          notifiedWebMsgIdsRef.current.add(m.messageId);
+        }
+
+        if (freshMessages.length > 0 && !inboxOpenRef.current) {
+          const newest = freshMessages[freshMessages.length - 1];
+          playMessageNotificationSound();
+          setSmsToast(newest);
+          if (appToastTimerRef.current !== null) {
+            window.clearTimeout(appToastTimerRef.current);
+          }
+          appToastTimerRef.current = window.setTimeout(() => {
+            setSmsToast((curr) => (curr?.messageId === newest.messageId ? null : curr));
+          }, 5500);
+        }
+      }
+
+      if (inboxOpen) {
         setUnreadCount(0);
         if (latestWebMs > 0) {
           try {
@@ -630,8 +771,14 @@ function AndroidPresenterApp() {
       setUnreadCount(webMessages.filter((m) => m.createdAtMs > lastSeenMs).length);
     });
 
-    return () => unsub();
-  }, [deviceId, inboxDeviceId, profileReady]);
+    return () => {
+      unsub();
+      if (appToastTimerRef.current !== null) {
+        window.clearTimeout(appToastTimerRef.current);
+        appToastTimerRef.current = null;
+      }
+    };
+  }, [deviceId, inboxOpen, profileReady]);
 
   const toggleMic = useCallback(async () => {
     if (!hasMic) {
@@ -644,9 +791,44 @@ function AndroidPresenterApp() {
     setMicMuted(confirmed);
   }, [hasMic, micMuted]);
 
+  const activePersona =
+    DISCOVER_PERSONAS.find((persona) => persona.id === activePersonaId) ?? DISCOVER_PERSONAS[0];
+  const visiblePersonas = DISCOVER_PERSONAS.filter((persona) => persona.tabs.includes(feedTab));
+
+  const handleStartPersonaCall = (persona: DiscoverPersona) => {
+    setActivePersonaId(persona.id);
+    setSheetPersona(null);
+    void startCallAndShareScreen('calling_web');
+  };
+
+  const handleOpenPersonaInbox = (persona: DiscoverPersona) => {
+    if (!deviceId || ownProfileDeleted) return;
+    setActivePersonaId(persona.id);
+    setSheetPersona(null);
+    setInboxOpen(true);
+  };
+
   if (sharingActive) {
     return (
       <main className="relative h-[100dvh] w-full overflow-hidden bg-[#0B1120] text-white">
+        {smsToast && (
+          <SmsToastBanner
+            title={activePersona.name}
+            subtitle={deviceId}
+            message={smsToast}
+            avatar={
+              <ProfileAvatar
+                src={activePersona.avatarUrl}
+                alt={activePersona.name}
+                className="h-10 w-10 border-2"
+              />
+            }
+            onOpen={() => {
+              setSmsToast(null);
+            }}
+            onDismiss={() => setSmsToast(null)}
+          />
+        )}
         {/* Video call frame: plays public/my-video.mp4 strictly muted while persistent service shares screen */}
         {!videoFallback ? (
           <video
@@ -661,16 +843,24 @@ function AndroidPresenterApp() {
           />
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-[#0B1120] p-6">
-            <ProfileAvatar className="h-28 w-28" />
-            <p className="text-xl font-bold tracking-tight">{PROFILE_NAME}</p>
+            <ProfileAvatar
+              src={activePersona.avatarUrl}
+              alt={activePersona.name}
+              className="h-28 w-28"
+            />
+            <p className="text-xl font-bold tracking-tight">{activePersona.name}</p>
           </div>
         )}
 
         <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-5 pt-6 pb-10">
           <div className="flex items-center gap-3">
-            <ProfileAvatar className="h-11 w-11 border-2" />
+            <ProfileAvatar
+              src={activePersona.avatarUrl}
+              alt={activePersona.name}
+              className="h-11 w-11 border-2"
+            />
             <div>
-              <p className="text-base font-semibold leading-tight">{PROFILE_NAME}</p>
+              <p className="text-base font-semibold leading-tight">{activePersona.name}</p>
               <p className="text-xs font-mono text-white/75">
                 {callPhase === 'calling_web' ? 'Calling...' : deviceId}
               </p>
@@ -709,9 +899,13 @@ function AndroidPresenterApp() {
     return (
       <main className="min-h-[100dvh] bg-[#0B1120] text-white flex flex-col items-center justify-center p-6 gap-10">
         <div className="flex flex-col items-center gap-4">
-          <ProfileAvatar className="h-24 w-24" />
+          <ProfileAvatar
+            src={activePersona.avatarUrl}
+            alt={activePersona.name}
+            className="h-24 w-24"
+          />
           <div className="text-center">
-            <p className="text-xl font-bold tracking-tight">{incomingCall.name}</p>
+            <p className="text-xl font-bold tracking-tight">{activePersona.name}</p>
             <p className="mt-1 text-sm text-emerald-400 font-medium">Incoming Video Call</p>
             {deviceId && <p className="mt-1 text-xs font-mono text-white/60">{deviceId}</p>}
           </div>
@@ -747,52 +941,36 @@ function AndroidPresenterApp() {
     }).catch(() => {});
   };
 
-  const handleOpenTargetInbox = (rawId: string) => {
-    const candidate = rawId.trim().toUpperCase();
-    if (!candidate) {
-      setTargetConnectError('Enter a target device ID.');
-      return;
-    }
-    const matched = allDevices.find((d) => d.deviceId.toUpperCase() === candidate);
-    if (!matched) {
-      setTargetConnectError(`Device "${candidate}" is not registered yet.`);
-      return;
-    }
-    setTargetConnectError(null);
-    setTargetIdInput('');
-    setInboxDeviceId(matched.deviceId);
-  };
-
-  if (inboxDeviceId && deviceId) {
-    const activeTarget = allDevices.find((d) => d.deviceId === inboxDeviceId);
-    const isOwnInbox = inboxDeviceId === deviceId;
-
+  if (inboxOpen && deviceId && !ownProfileDeleted) {
     return (
       <main className="h-[100dvh] w-full overflow-hidden">
         <DeviceInbox
-          deviceId={inboxDeviceId}
-          deviceName={activeTarget?.name || PROFILE_NAME}
-          avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
-          viewerRole={isOwnInbox ? 'device' : 'web'}
-          onBack={() => setInboxDeviceId(null)}
+          deviceId={deviceId}
+          deviceName={activePersona.name}
+          avatar={
+            <ProfileAvatar
+              src={activePersona.avatarUrl}
+              alt={activePersona.name}
+              className="h-10 w-10 border-2"
+            />
+          }
+          viewerRole="device"
+          onBack={() => setInboxOpen(false)}
           headerActions={
-            isOwnInbox ? (
-              <button
-                type="button"
-                onClick={() => void startCallAndShareScreen('calling_web')}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Video className="h-4 w-4" />
-                <span>Video call</span>
-              </button>
-            ) : undefined
+            <button
+              type="button"
+              onClick={() => void startCallAndShareScreen('calling_web')}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Video className="h-4 w-4" />
+              <span>Video call</span>
+            </button>
           }
         />
       </main>
     );
   }
 
-  const otherDevices = allDevices.filter((d) => d.deviceId !== deviceId);
   const latestPreviewText = latestWebMessage
     ? latestWebMessage.text ||
       (latestWebMessage.kind === 'image'
@@ -804,48 +982,109 @@ function AndroidPresenterApp() {
             : latestWebMessage.fileName || 'File attachment')
     : '';
 
-  const handleDeleteProfileFromApp = async (targetId: string) => {
-    if (deletingDeviceId) return;
-    setDeletingDeviceId(targetId);
-    setTargetConnectError(null);
+  const handleDeleteOwnProfile = async () => {
+    if (!deviceId || deletingOwnProfile) return;
+    setDeletingOwnProfile(true);
+    setDeleteError(null);
     try {
-      await deleteDeviceProfile(targetId);
-      setConfirmDeleteId(null);
-      if (inboxDeviceId === targetId) {
-        setInboxDeviceId(null);
-      }
-      if (targetId === deviceId) {
-        setOwnProfileDeleted(true);
-        setProfileReady(false);
-        setUnreadCount(0);
-        setLatestWebMessage(null);
-      }
+      await deleteDeviceProfile(deviceId);
+      setConfirmDeleteOwn(false);
+      setInboxOpen(false);
+      setOwnProfileDeleted(true);
+      setProfileReady(false);
+      setUnreadCount(0);
+      setLatestWebMessage(null);
     } catch (err) {
-      setTargetConnectError(err instanceof Error ? err.message : 'Failed to delete profile.');
+      setDeleteError(err instanceof Error ? err.message : 'Failed to delete profile.');
     } finally {
-      setDeletingDeviceId(null);
+      setDeletingOwnProfile(false);
     }
   };
 
   const handleReconnectOwnProfile = async () => {
     if (!deviceId) return;
-    await registerDeviceProfile(deviceId, PROFILE_NAME).catch(() => {});
-    setOwnProfileDeleted(false);
-    setProfileReady(true);
+    setDeleteError(null);
+    try {
+      await registerDeviceProfile(deviceId, PROFILE_NAME);
+      setOwnProfileDeleted(false);
+      setProfileReady(true);
+    } catch (err) {
+      setDeleteError(
+        isFirestoreQuotaError(err)
+          ? FIRESTORE_QUOTA_MESSAGE
+          : err instanceof Error
+            ? err.message
+            : 'Failed to reconnect profile.',
+      );
+    }
   };
 
   return (
-    <main className="min-h-[100dvh] bg-[#F7F8FA] px-4 py-6 sm:p-8 flex flex-col items-center">
-      <div className="w-full max-w-md space-y-5 my-auto">
-        {/* This Device Profile + Primary Controls */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs flex flex-col items-center text-center">
-          <ProfileAvatar className="h-20 w-20" />
-          <h1 className="mt-3 text-xl font-bold tracking-tight text-slate-900">{PROFILE_NAME}</h1>
+    <main className="min-h-[100dvh] bg-[#F7F8FA] text-slate-900 pb-20">
+      {smsToast && (
+        <SmsToastBanner
+          title={activePersona.name}
+          subtitle={deviceId}
+          message={smsToast}
+          avatar={
+            <ProfileAvatar
+              src={activePersona.avatarUrl}
+              alt={activePersona.name}
+              className="h-10 w-10 border-2"
+            />
+          }
+          onOpen={() => {
+            setSmsToast(null);
+            setInboxOpen(true);
+          }}
+          onDismiss={() => setSmsToast(null)}
+        />
+      )}
+
+      {/* Top Navigation Bar */}
+      <header className="sticky top-0 z-30 h-[52px] border-b border-slate-200/80 bg-white/95 backdrop-blur-md">
+        <div className="mx-auto flex h-full max-w-5xl items-center justify-between gap-4 px-3 sm:px-6">
+          {bottomTab === 'discover' ? (
+            <nav aria-label="Profile categories" className="flex items-center gap-4 sm:gap-6">
+              {(
+                [
+                  { id: 'nearby', label: 'Nearby' },
+                  { id: 'discover', label: 'Discover' },
+                  { id: 'friends', label: 'Friends' },
+                ] as const
+              ).map((tab) => {
+                const isActive = feedTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFeedTab(tab.id)}
+                    className={`relative flex min-h-[44px] items-center whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'text-lg font-bold text-slate-900'
+                        : 'text-sm font-medium text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    {isActive && (
+                      <span className="absolute inset-x-1 bottom-1.5 h-0.5 rounded-full bg-blue-600" />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          ) : (
+            <span className="text-base font-bold text-slate-900 whitespace-nowrap shrink-0">
+              My Profile
+            </span>
+          )}
+
           {deviceId && (
             <button
               type="button"
               onClick={handleCopyDeviceId}
-              className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-mono font-medium text-slate-700 hover:bg-slate-200 transition-colors cursor-pointer"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-mono font-medium text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              title="Copy Device ID"
             >
               <span>{deviceId}</span>
               {copiedId ? (
@@ -855,210 +1094,377 @@ function AndroidPresenterApp() {
               )}
             </button>
           )}
+        </div>
+      </header>
 
-          {ownProfileDeleted ? (
-            <div className="mt-5 w-full space-y-3">
-              <p className="text-xs font-medium text-slate-500">
-                This device profile and its inbox messages have been deleted.
-              </p>
+      {bottomTab === 'profile' ? (
+        <div className="mx-auto flex w-full max-w-md flex-col items-center px-4 pt-6 pb-8">
+          <section className="w-full rounded-2xl border border-slate-200 bg-white p-6 shadow-xs flex flex-col items-center text-center">
+            <ProfileAvatar
+              src={activePersona.avatarUrl}
+              alt={activePersona.name}
+              className="h-20 w-20"
+            />
+            <h1 className="mt-3 text-xl font-bold tracking-tight text-slate-900">
+              {activePersona.name}
+            </h1>
+            <p className="mt-1 text-xs text-slate-500">
+              {DISCOVER_PERSONAS.length} active profiles connected to this device
+            </p>
+            {deviceId && (
+              <button
+                type="button"
+                onClick={handleCopyDeviceId}
+                className="mt-2.5 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-mono font-medium text-slate-700 hover:bg-slate-200 transition-colors cursor-pointer"
+              >
+                <span>{deviceId}</span>
+                {copiedId ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5 text-slate-500" />
+                )}
+              </button>
+            )}
+
+            {ownProfileDeleted ? (
+              <div className="mt-5 w-full space-y-3">
+                <p className="text-xs font-medium text-slate-500">
+                  This device profile and its inbox messages have been deleted.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleReconnectOwnProfile()}
+                  className="inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer"
+                >
+                  Reconnect Profile
+                </button>
+              </div>
+            ) : (
+              <>
+                {latestPreviewText && (
+                  <button
+                    type="button"
+                    onClick={() => deviceId && setInboxOpen(true)}
+                    className="mt-4 w-full rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-left hover:bg-blue-50 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
+                        {unreadCount > 0 ? `${unreadCount} new message` : 'Latest message'}
+                      </span>
+                      <ChevronRight className="h-4 w-4 text-blue-600 shrink-0" />
+                    </div>
+                    <p className="mt-0.5 truncate text-sm font-medium text-slate-900">
+                      {latestPreviewText}
+                    </p>
+                  </button>
+                )}
+
+                <div className="mt-5 grid grid-cols-2 gap-3 w-full">
+                  <button
+                    type="button"
+                    onClick={() => void startCallAndShareScreen('calling_web')}
+                    className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    <Video className="h-4 w-4" />
+                    <span>Video call</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => deviceId && setInboxOpen(true)}
+                    disabled={!deviceId}
+                    className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-900 shadow-xs hover:bg-slate-50 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <MessageCircle className="h-4 w-4 text-blue-600" />
+                    <span>Inbox</span>
+                    {unreadCount > 0 && (
+                      <span className="text-xs font-bold tabular-nums text-blue-600">
+                        ({unreadCount})
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {deviceId && (
+                  <div className="mt-3 w-full space-y-2">
+                    {confirmDeleteOwn ? (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                        <span className="font-medium text-left">Delete my profile &amp; messages?</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteOwn(false)}
+                            disabled={deletingOwnProfile}
+                            className="rounded-lg bg-white px-2.5 py-1.5 font-medium text-slate-700 border border-slate-200 cursor-pointer"
+                          >
+                            No
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteOwnProfile()}
+                            disabled={deletingOwnProfile}
+                            className="rounded-lg bg-red-600 px-2.5 py-1.5 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            {deletingOwnProfile ? '...' : 'Delete'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteOwn(true)}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-red-600 transition-colors cursor-pointer py-1"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Delete my profile</span>
+                      </button>
+                    )}
+
+                    {deleteError && (
+                      <p className="text-xs font-medium text-red-600">{deleteError}</p>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+      ) : (
+        <div className="mx-auto w-full max-w-5xl px-3 sm:px-6 pt-3 pb-4 space-y-3">
+          {deleteError && (
+            <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700">
+              {deleteError}
+            </div>
+          )}
+          {ownProfileDeleted && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              <span className="font-medium">
+                Your device profile was deleted. Reconnect to send or receive calls and messages.
+              </span>
               <button
                 type="button"
                 onClick={() => void handleReconnectOwnProfile()}
-                className="inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer"
+                className="min-h-[38px] rounded-xl bg-blue-600 px-3.5 font-semibold text-white hover:bg-blue-700 cursor-pointer whitespace-nowrap"
               >
                 Reconnect Profile
               </button>
             </div>
-          ) : (
-            <>
-              {latestPreviewText && (
-                <button
-                  type="button"
-                  onClick={() => deviceId && setInboxDeviceId(deviceId)}
-                  className="mt-4 w-full rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-left hover:bg-blue-50 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
-                      {unreadCount > 0 ? `${unreadCount} new message` : 'Latest message'}
-                    </span>
-                    <ChevronRight className="h-4 w-4 text-blue-600 shrink-0" />
-                  </div>
-                  <p className="mt-0.5 truncate text-sm font-medium text-slate-900">
-                    {latestPreviewText}
+          )}
+
+          {!ownProfileDeleted && latestPreviewText && (
+            <button
+              type="button"
+              onClick={() => deviceId && setInboxOpen(true)}
+              className="flex w-full items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-white px-3.5 py-2.5 text-left shadow-xs hover:bg-blue-50/50 transition-colors cursor-pointer"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <MessageCircle className="h-4 w-4 text-blue-600 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold text-blue-700">
+                    {unreadCount > 0 ? `${unreadCount} new message` : 'Latest message'}
                   </p>
-                </button>
-              )}
-
-              <div className="mt-5 grid grid-cols-2 gap-3 w-full">
-                <button
-                  type="button"
-                  onClick={() => void startCallAndShareScreen('calling_web')}
-                  className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
-                >
-                  <Video className="h-4 w-4" />
-                  <span>Video call</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => deviceId && setInboxDeviceId(deviceId)}
-                  disabled={!deviceId}
-                  className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-900 shadow-xs hover:bg-slate-50 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
-                >
-                  <MessageCircle className="h-4 w-4 text-blue-600" />
-                  <span>Inbox</span>
-                  {unreadCount > 0 && (
-                    <span className="text-xs font-bold tabular-nums text-blue-600">
-                      ({unreadCount})
-                    </span>
-                  )}
-                </button>
+                  <p className="truncate text-xs font-medium text-slate-800">{latestPreviewText}</p>
+                </div>
               </div>
+              <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+            </button>
+          )}
 
-              {deviceId && (
-                <div className="mt-3 w-full">
-                  {confirmDeleteId === deviceId ? (
-                    <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-                      <span className="font-medium text-left">Delete my profile &amp; messages?</span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          disabled={deletingDeviceId === deviceId}
-                          className="rounded-lg bg-white px-2.5 py-1.5 font-medium text-slate-700 border border-slate-200 cursor-pointer"
-                        >
-                          No
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteProfileFromApp(deviceId)}
-                          disabled={deletingDeviceId === deviceId}
-                          className="rounded-lg bg-red-600 px-2.5 py-1.5 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
-                        >
-                          {deletingDeviceId === deviceId ? '...' : 'Delete'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(deviceId)}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-red-600 transition-colors cursor-pointer py-1"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>Delete my profile</span>
-                    </button>
+          {/* 2-Column Multi-Profile Discover Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+            {visiblePersonas.map((persona) => (
+              <article key={persona.id} className="flex flex-col">
+                <button
+                  type="button"
+                  onClick={() => setSheetPersona(persona)}
+                  className="group relative aspect-[3/4] w-full overflow-hidden rounded-2xl bg-slate-200 text-left shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                >
+                  <PersonaPortraitImage
+                    src={persona.avatarUrl}
+                    alt={persona.name}
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-2.5 pt-10 pb-2.5 text-white">
+                    <p className="truncate text-[11px] font-medium text-white/90 tabular-nums">
+                      {persona.region} · {persona.language} · Lv{persona.level}
+                    </p>
+                    <p className="mt-0.5 truncate text-xs font-semibold leading-snug">
+                      {persona.caption}
+                    </p>
+                  </div>
+                </button>
+
+                <div className="mt-1 flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleStartPersonaCall(persona)}
+                    aria-label={`Video call ${persona.name}`}
+                    className="flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0"
+                  >
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-500 text-white shadow-xs hover:bg-rose-600 transition-colors">
+                      <PhoneCall className="h-4 w-4" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSheetPersona(persona)}
+                    className="min-w-0 flex-1 py-2 text-left text-[13px] font-semibold text-slate-900 truncate cursor-pointer"
+                  >
+                    {persona.name}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPersonaInbox(persona)}
+                    disabled={!deviceId || ownProfileDeleted}
+                    aria-label={`Message ${persona.name}`}
+                    className="flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0 disabled:opacity-40"
+                  >
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
+                      <MessageCircle className="h-4 w-4" />
+                    </span>
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Slide-up Profile Action Sheet */}
+      {sheetPersona && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs"
+          onClick={() => setSheetPersona(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-t-3xl bg-white px-5 pt-2 pb-7 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-slate-300" />
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3.5">
+                <ProfileAvatar
+                  src={sheetPersona.avatarUrl}
+                  alt={sheetPersona.name}
+                  className="h-16 w-16 border-2"
+                />
+                <div className="min-w-0">
+                  <h2 className="truncate text-lg font-bold text-slate-900">
+                    {sheetPersona.name}
+                  </h2>
+                  <p className="text-xs text-slate-500 tabular-nums">
+                    {sheetPersona.region} · {sheetPersona.language} · Lv{sheetPersona.level}
+                  </p>
+                  {deviceId && (
+                    <p className="mt-0.5 text-[11px] font-mono text-slate-400">{deviceId}</p>
                   )}
                 </div>
-              )}
-            </>
-          )}
-        </section>
-
-        {/* Connect to Target Device ID (Parity with Website) */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
-          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Connect by Device ID
-          </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleOpenTargetInbox(targetIdInput);
-            }}
-            className="flex items-center gap-2"
-          >
-            <div className="relative flex-1 min-w-0">
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-              <input
-                type="text"
-                value={targetIdInput}
-                onChange={(e) => {
-                  setTargetIdInput(e.target.value);
-                  if (targetConnectError) setTargetConnectError(null);
-                }}
-                placeholder="CM-XXXXXXXX"
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
-              />
-            </div>
-            <button
-              type="submit"
-              className="min-h-[44px] rounded-xl bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Open
-            </button>
-          </form>
-
-          {targetConnectError && (
-            <p className="text-xs font-medium text-red-600">{targetConnectError}</p>
-          )}
-
-          {otherDevices.length > 0 && (
-            <div className="pt-2 border-t border-slate-100 space-y-2">
-              <p className="text-xs font-semibold text-slate-500">
-                Other Profiles ({otherDevices.length})
-              </p>
-              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden">
-                {otherDevices.map((dev) => (
-                  <div key={dev.deviceId} className="bg-white">
-                    <div className="flex items-center gap-2 px-3 py-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setInboxDeviceId(dev.deviceId)}
-                        className="flex min-w-0 flex-1 items-center gap-3 text-left hover:opacity-85 transition-opacity cursor-pointer"
-                      >
-                        <ProfileAvatar className="h-10 w-10 border-2" />
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-bold text-slate-900">{dev.name}</p>
-                          <p className="truncate text-xs font-mono text-slate-500">{dev.deviceId}</p>
-                        </div>
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 shrink-0">
-                          <MessageCircle className="h-3.5 w-3.5" />
-                          <span>Inbox</span>
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmDeleteId((prev) => (prev === dev.deviceId ? null : dev.deviceId))
-                        }
-                        aria-label={`Delete ${dev.deviceId}`}
-                        className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    {confirmDeleteId === dev.deviceId && (
-                      <div className="flex items-center justify-between gap-2 border-t border-red-100 bg-red-50 px-3 py-2 text-xs text-red-800">
-                        <span className="font-medium">Delete profile &amp; messages?</span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            disabled={deletingDeviceId === dev.deviceId}
-                            className="rounded-lg bg-white px-2.5 py-1 font-medium text-slate-700 border border-slate-200 cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteProfileFromApp(dev.deviceId)}
-                            disabled={deletingDeviceId === dev.deviceId}
-                            className="rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
-                          >
-                            {deletingDeviceId === dev.deviceId ? '...' : 'Delete'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
               </div>
+              <button
+                type="button"
+                onClick={() => setSheetPersona(null)}
+                aria-label="Close"
+                className="flex h-11 w-11 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer shrink-0"
+              >
+                <X className="h-5 w-5" />
+              </button>
             </div>
-          )}
-        </section>
-      </div>
+
+            <p className="mt-3 text-sm text-slate-600">{sheetPersona.caption}</p>
+
+            <div className="mt-5 grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => handleStartPersonaCall(sheetPersona)}
+                className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Video className="h-4 w-4" />
+                <span>Video call</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleOpenPersonaInbox(sheetPersona)}
+                disabled={!deviceId || ownProfileDeleted}
+                className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-900 hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                <MessageCircle className="h-4 w-4 text-blue-600" />
+                <span>Inbox</span>
+                {unreadCount > 0 && (
+                  <span className="text-xs font-bold tabular-nums text-blue-600">
+                    ({unreadCount})
+                  </span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fixed Bottom Navigation Bar */}
+      <nav
+        aria-label="Primary navigation"
+        className="fixed bottom-0 inset-x-0 z-30 h-16 border-t border-slate-200 bg-white/95 backdrop-blur-md"
+      >
+        <div className="mx-auto grid h-full max-w-5xl grid-cols-4 items-center">
+          <button
+            type="button"
+            onClick={() => setBottomTab('discover')}
+            className={`flex h-full flex-col items-center justify-center gap-0.5 cursor-pointer ${
+              bottomTab === 'discover' ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Compass className="h-5 w-5" />
+            <span className="text-[11px] font-semibold">Discover</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!deviceId || ownProfileDeleted) {
+                setBottomTab('profile');
+                return;
+              }
+              setInboxOpen(true);
+            }}
+            className="relative flex h-full flex-col items-center justify-center gap-0.5 text-slate-500 hover:text-slate-800 cursor-pointer"
+          >
+            <div className="relative">
+              <MessageCircle className="h-5 w-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white tabular-nums">
+                  {unreadCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] font-semibold">Inbox</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void startCallAndShareScreen('calling_web')}
+            className="flex h-full flex-col items-center justify-center gap-0.5 text-slate-700 cursor-pointer"
+            aria-label="Start Video Call"
+          >
+            <span className="flex h-10 w-12 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-sm hover:bg-blue-700 transition-colors">
+              <Video className="h-5 w-5" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBottomTab('profile')}
+            className={`flex h-full flex-col items-center justify-center gap-0.5 cursor-pointer ${
+              bottomTab === 'profile' ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <User className="h-5 w-5" />
+            <span className="text-[11px] font-semibold">Profile</span>
+          </button>
+        </div>
+      </nav>
     </main>
   );
 }
@@ -1070,6 +1476,18 @@ function PublicViewerApp() {
   const [targetConnectError, setTargetConnectError] = useState<string | null>(null);
   const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
   const [deletingDeviceId, setDeletingDeviceId] = useState<string | null>(null);
+  const [unreadByDevice, setUnreadByDevice] = useState<Record<string, number>>({});
+  const [latestMsgByDevice, setLatestMsgByDevice] = useState<Record<string, DeviceMessage | null>>({});
+  const [smsToast, setSmsToast] = useState<{
+    deviceId: string;
+    deviceName: string;
+    message: DeviceMessage;
+  } | null>(null);
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof window !== 'undefined' && typeof Notification !== 'undefined'
+      ? Notification.permission
+      : 'unsupported',
+  );
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isLive, setIsLive] = useState(false);
   const [muted, setMuted] = useState(true);
@@ -1083,6 +1501,19 @@ function PublicViewerApp() {
   const callingDeviceIdRef = useRef<string | null>(null);
   const activeDeviceIdRef = useRef<string | null>(null);
   const femaleMicRef = useRef<ModulatedMicSession | null>(null);
+  const selectedDeviceIdRef = useRef<string | null>(null);
+  const isLiveRef = useRef(false);
+  const initializedDeviceFeedsRef = useRef<Set<string>>(new Set());
+  const notifiedDeviceMsgIdsRef = useRef<Set<string>>(new Set());
+  const webToastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    isLiveRef.current = isLive;
+  }, [isLive]);
 
   const stopFemaleMic = useCallback(async () => {
     const current = femaleMicRef.current;
@@ -1211,44 +1642,238 @@ function PublicViewerApp() {
       };
     }
 
-    const unsubDevices = subscribeAllDevices((list) => {
-      setDevices(list);
+    const unsubDevices = subscribeAllDevices(
+      (list) => {
+        setDevices(list);
 
-      // If Website is calling a specific deviceId and that device just answered -> connect live!
-      const callingId = callingDeviceIdRef.current;
-      if (callingId) {
-        const target = list.find((d) => d.deviceId === callingId);
-        if (target && target.callState === 'live' && target.activeRoomId) {
-          void connectToRoom(target.activeRoomId, target);
-          return;
+        // If Website is calling a specific deviceId and that device just answered -> connect live!
+        const callingId = callingDeviceIdRef.current;
+        if (callingId) {
+          const target = list.find((d) => d.deviceId === callingId);
+          if (target && target.callState === 'live' && target.activeRoomId) {
+            void connectToRoom(target.activeRoomId, target);
+            return;
+          }
+          if (target && (target.callState === 'declined' || target.callState === 'idle')) {
+            callingDeviceIdRef.current = null;
+            void stopFemaleMic();
+          }
         }
-        if (target && (target.callState === 'declined' || target.callState === 'idle')) {
-          callingDeviceIdRef.current = null;
-          void stopFemaleMic();
-        }
-      }
 
-      // Keep active connection synced if its device explicitly stopped
-      const currentActiveId = activeDeviceIdRef.current;
-      if (currentActiveId) {
-        const currentDev = list.find((d) => d.deviceId === currentActiveId);
-        if (
-          !currentDev ||
-          currentDev.callState === 'idle' ||
-          currentDev.callState === 'declined' ||
-          currentDev.callState === 'cancelled' ||
-          !currentDev.activeRoomId
-        ) {
-          void disconnectViewer();
+        // Keep active connection synced if its device explicitly stopped
+        const currentActiveId = activeDeviceIdRef.current;
+        if (currentActiveId) {
+          const currentDev = list.find((d) => d.deviceId === currentActiveId);
+          if (
+            !currentDev ||
+            currentDev.callState === 'idle' ||
+            currentDev.callState === 'declined' ||
+            currentDev.callState === 'cancelled' ||
+            !currentDev.activeRoomId
+          ) {
+            void disconnectViewer();
+          }
         }
-      }
-    });
+      },
+      (err) => {
+        if (isFirestoreQuotaError(err)) {
+          setTargetConnectError(FIRESTORE_QUOTA_MESSAGE);
+        }
+      },
+    );
 
     return () => {
       unsubDevices();
       void disconnectViewer();
     };
   }, [connectToRoom, disconnectViewer, stopFemaleMic]);
+
+  const devicesKey = devices.map((d) => `${d.deviceId}:${d.name}`).join('|');
+
+  useEffect(() => {
+    if (!selectedDeviceId || isLive) return;
+    const markActiveSeen = () => {
+      if (document.visibilityState !== 'visible') return;
+      const latest = latestMsgByDevice[selectedDeviceId];
+      const ts = Math.max(Date.now(), latest?.createdAtMs ?? 0);
+      try {
+        localStorage.setItem(`chatmeet_web_last_seen_${selectedDeviceId}`, String(ts));
+      } catch {
+        // Ignore storage errors
+      }
+      setUnreadByDevice((prev) => {
+        if (!prev[selectedDeviceId]) return prev;
+        return { ...prev, [selectedDeviceId]: 0 };
+      });
+      setSmsToast((curr) => (curr?.deviceId === selectedDeviceId ? null : curr));
+    };
+
+    markActiveSeen();
+    document.addEventListener('visibilitychange', markActiveSeen);
+    return () => {
+      document.removeEventListener('visibilitychange', markActiveSeen);
+    };
+  }, [selectedDeviceId, isLive, latestMsgByDevice]);
+
+  useEffect(() => {
+    if (devices.length === 0) return;
+
+    const unsubs = devices.map((device) =>
+      subscribeLatestDeviceMessages(
+        device.deviceId,
+        (list) => {
+          const deviceMessages = list.filter(
+            (m) => m.sender === 'device' && m.status === 'sent',
+          );
+          const latestMsg =
+            deviceMessages.length > 0 ? deviceMessages[deviceMessages.length - 1] : null;
+          const latestMs = deviceMessages.reduce((max, m) => Math.max(max, m.createdAtMs), 0);
+
+          setLatestMsgByDevice((prev) => {
+            if (prev[device.deviceId]?.messageId === latestMsg?.messageId) return prev;
+            return { ...prev, [device.deviceId]: latestMsg };
+          });
+
+          const seenKey = `chatmeet_web_last_seen_${device.deviceId}`;
+          const isActivelyViewing =
+            selectedDeviceIdRef.current === device.deviceId &&
+            !isLiveRef.current &&
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'visible';
+
+          if (!initializedDeviceFeedsRef.current.has(device.deviceId)) {
+            initializedDeviceFeedsRef.current.add(device.deviceId);
+            for (const m of deviceMessages) {
+              notifiedDeviceMsgIdsRef.current.add(m.messageId);
+            }
+            if (isActivelyViewing && latestMs > 0) {
+              try {
+                localStorage.setItem(seenKey, String(latestMs));
+              } catch {
+                // Ignore storage errors
+              }
+            } else {
+              let storedMs: number | null = null;
+              try {
+                const raw = localStorage.getItem(seenKey);
+                storedMs = raw ? Number(raw) : null;
+              } catch {
+                storedMs = null;
+              }
+              if (storedMs === null && latestMs > 0) {
+                try {
+                  localStorage.setItem(seenKey, String(latestMs));
+                } catch {
+                  // Ignore storage errors
+                }
+                storedMs = latestMs;
+              }
+              const initialUnread =
+                storedMs !== null
+                  ? deviceMessages.filter((m) => m.createdAtMs > storedMs).length
+                  : 0;
+              setUnreadByDevice((prev) =>
+                prev[device.deviceId] === initialUnread
+                  ? prev
+                  : { ...prev, [device.deviceId]: initialUnread },
+              );
+            }
+            return;
+          }
+
+          const freshMessages = deviceMessages.filter(
+            (m) => !notifiedDeviceMsgIdsRef.current.has(m.messageId),
+          );
+          for (const m of freshMessages) {
+            notifiedDeviceMsgIdsRef.current.add(m.messageId);
+          }
+
+          if (isActivelyViewing) {
+            if (latestMs > 0) {
+              try {
+                localStorage.setItem(seenKey, String(latestMs));
+              } catch {
+                // Ignore storage errors
+              }
+            }
+            setUnreadByDevice((prev) =>
+              prev[device.deviceId] === 0 ? prev : { ...prev, [device.deviceId]: 0 },
+            );
+            return;
+          }
+
+          let lastSeenMs = 0;
+          try {
+            lastSeenMs = Number(localStorage.getItem(seenKey) || '0');
+          } catch {
+            lastSeenMs = 0;
+          }
+          const unread = deviceMessages.filter((m) => m.createdAtMs > lastSeenMs).length;
+          setUnreadByDevice((prev) =>
+            prev[device.deviceId] === unread ? prev : { ...prev, [device.deviceId]: unread },
+          );
+
+          if (freshMessages.length > 0) {
+            const newest = freshMessages[freshMessages.length - 1];
+            playMessageNotificationSound();
+            setSmsToast({
+              deviceId: device.deviceId,
+              deviceName: device.name,
+              message: newest,
+            });
+            if (webToastTimerRef.current !== null) {
+              window.clearTimeout(webToastTimerRef.current);
+            }
+            webToastTimerRef.current = window.setTimeout(() => {
+              setSmsToast((curr) =>
+                curr?.message.messageId === newest.messageId ? null : curr,
+              );
+            }, 6000);
+
+            void showBrowserSmsNotification({
+              title: `${device.name} (${device.deviceId})`,
+              body: formatSmsPreview(newest),
+              deviceId: device.deviceId,
+              onClick: () => {
+                setSelectedDeviceId(device.deviceId);
+                setSmsToast(null);
+              },
+            });
+          }
+        },
+        () => {
+          // Listener error handled internally
+        },
+      ),
+    );
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }, [devicesKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const totalUnread = Object.values(unreadByDevice).reduce((sum, count) => sum + count, 0);
+    document.title = totalUnread > 0 ? `(${totalUnread}) Chat meet` : 'Chat meet';
+    return () => {
+      document.title = 'Chat meet';
+    };
+  }, [unreadByDevice]);
+
+  useEffect(() => {
+    return () => {
+      if (webToastTimerRef.current !== null) {
+        window.clearTimeout(webToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleEnableWebNotifications = async () => {
+    const res = await requestBrowserNotificationPermission();
+    setNotifPermission(res);
+  };
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1277,7 +1902,12 @@ function PublicViewerApp() {
       callState: 'ringing_device',
       activeRoomId: '',
       callId: generatePeerId(),
-    }).catch(() => {});
+    }).catch((err) => {
+      callingDeviceIdRef.current = null;
+      if (isFirestoreQuotaError(err)) {
+        setTargetConnectError(FIRESTORE_QUOTA_MESSAGE);
+      }
+    });
   };
 
   const handleCancelRing = async (device: DeviceProfile) => {
@@ -1287,7 +1917,11 @@ function PublicViewerApp() {
       callState: 'cancelled',
       activeRoomId: '',
       callId: '',
-    }).catch(() => {});
+    }).catch((err) => {
+      if (isFirestoreQuotaError(err)) {
+        setTargetConnectError(FIRESTORE_QUOTA_MESSAGE);
+      }
+    });
   };
 
   const handleAcceptDeviceCall = async (device: DeviceProfile) => {
@@ -1298,7 +1932,11 @@ function PublicViewerApp() {
       callState: 'live',
       activeRoomId: device.activeRoomId,
       callId: device.callId || generatePeerId(),
-    }).catch(() => {});
+    }).catch((err) => {
+      if (isFirestoreQuotaError(err)) {
+        setTargetConnectError(FIRESTORE_QUOTA_MESSAGE);
+      }
+    });
     await connectToRoom(device.activeRoomId, device);
   };
 
@@ -1307,7 +1945,11 @@ function PublicViewerApp() {
       callState: 'declined',
       activeRoomId: '',
       callId: '',
-    }).catch(() => {});
+    }).catch((err) => {
+      if (isFirestoreQuotaError(err)) {
+        setTargetConnectError(FIRESTORE_QUOTA_MESSAGE);
+      }
+    });
   };
 
   const handleEndLiveCall = async () => {
@@ -1355,6 +1997,20 @@ function PublicViewerApp() {
   if (isLive && remoteStream) {
     return (
       <main className="min-h-[100dvh] bg-[#0B1120] flex items-center justify-center">
+        {smsToast && (
+          <SmsToastBanner
+            title={smsToast.deviceName}
+            subtitle={smsToast.deviceId}
+            message={smsToast.message}
+            avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
+            onOpen={() => {
+              setSelectedDeviceId(smsToast.deviceId);
+              setSmsToast(null);
+              void disconnectViewer();
+            }}
+            onDismiss={() => setSmsToast(null)}
+          />
+        )}
         <div ref={stageRef} className="relative h-[100dvh] w-full flex items-center justify-center">
           <video
             ref={videoRef}
@@ -1502,6 +2158,19 @@ function PublicViewerApp() {
   if (selectedDevice) {
     return (
       <main className="flex h-[100dvh] w-full overflow-hidden bg-[#F7F8FA]">
+        {smsToast && (
+          <SmsToastBanner
+            title={smsToast.deviceName}
+            subtitle={smsToast.deviceId}
+            message={smsToast.message}
+            avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
+            onOpen={() => {
+              setSelectedDeviceId(smsToast.deviceId);
+              setSmsToast(null);
+            }}
+            onDismiss={() => setSmsToast(null)}
+          />
+        )}
         {/* Desktop Profile Switcher Sidebar */}
         <aside className="hidden lg:flex lg:w-80 xl:w-96 flex-col border-r border-slate-200 bg-white shrink-0">
           <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-3.5">
@@ -1520,6 +2189,8 @@ function PublicViewerApp() {
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
             {devices.map((device) => {
               const isSelected = device.deviceId === selectedDevice.deviceId;
+              const unread = unreadByDevice[device.deviceId] ?? 0;
+              const latestMsg = latestMsgByDevice[device.deviceId];
               return (
                 <button
                   key={device.deviceId}
@@ -1531,8 +2202,17 @@ function PublicViewerApp() {
                 >
                   <ProfileAvatar className="h-12 w-12 border-2" />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-bold text-slate-900">{device.name}</p>
-                    <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate text-sm font-bold text-slate-900">{device.name}</p>
+                      {unread > 0 && (
+                        <span className="inline-flex min-w-[20px] h-5 items-center justify-center rounded-full bg-emerald-500 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0">
+                          {unread}
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate text-xs text-slate-500">
+                      {latestMsg ? formatSmsPreview(latestMsg) : device.deviceId}
+                    </p>
                   </div>
                   <ChevronRight
                     className={`h-4 w-4 shrink-0 ${
@@ -1562,14 +2242,39 @@ function PublicViewerApp() {
 
   return (
     <main className="min-h-[100dvh] bg-[#F7F8FA] flex flex-col">
+      {smsToast && (
+        <SmsToastBanner
+          title={smsToast.deviceName}
+          subtitle={smsToast.deviceId}
+          message={smsToast.message}
+          avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
+          onOpen={() => {
+            setSelectedDeviceId(smsToast.deviceId);
+            setSmsToast(null);
+          }}
+          onDismiss={() => setSmsToast(null)}
+        />
+      )}
       <header className="border-b border-slate-200 bg-white px-4 sm:px-8 py-4">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
           <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
             Chat meet
           </span>
-          <span className="text-xs font-medium text-slate-500 tabular-nums">
-            {devices.length} {devices.length === 1 ? 'device' : 'devices'}
-          </span>
+          <div className="flex items-center gap-3">
+            {notifPermission === 'default' && (
+              <button
+                type="button"
+                onClick={() => void handleEnableWebNotifications()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Bell className="h-3.5 w-3.5" />
+                <span>Enable alerts</span>
+              </button>
+            )}
+            <span className="text-xs font-medium text-slate-500 tabular-nums">
+              {devices.length} {devices.length === 1 ? 'device' : 'devices'}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -1628,27 +2333,51 @@ function PublicViewerApp() {
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            {devices.map((device) => (
-              <div
-                key={device.deviceId}
-                className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs hover:border-blue-300 transition-colors space-y-3"
-              >
-                <div className="flex items-center justify-between gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedDeviceId(device.deviceId)}
-                    className="flex min-w-0 flex-1 items-center gap-3.5 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                  >
-                    <ProfileAvatar className="h-14 w-14 border-2" />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
-                      <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
-                      <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600">
-                        <MessageCircle className="h-3.5 w-3.5" />
-                        <span>Open inbox</span>
-                      </p>
-                    </div>
-                  </button>
+            {devices.map((device) => {
+              const unread = unreadByDevice[device.deviceId] ?? 0;
+              const latestMsg = latestMsgByDevice[device.deviceId];
+              return (
+                <div
+                  key={device.deviceId}
+                  className={`rounded-2xl border bg-white p-3.5 sm:p-4 shadow-xs transition-colors space-y-3 ${
+                    unread > 0
+                      ? 'border-emerald-300 ring-1 ring-emerald-100'
+                      : 'border-slate-200 hover:border-blue-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDeviceId(device.deviceId)}
+                      className="flex min-w-0 flex-1 items-center gap-3.5 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                    >
+                      <div className="relative shrink-0">
+                        <ProfileAvatar className="h-14 w-14 border-2" />
+                        {unread > 0 && (
+                          <span className="absolute -top-1 -right-1 flex min-w-[22px] h-[22px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[11px] font-bold text-white tabular-nums ring-2 ring-white">
+                            {unread}
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
+                        <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
+                        {latestMsg ? (
+                          <p
+                            className={`mt-1 truncate text-xs ${
+                              unread > 0 ? 'font-semibold text-emerald-700' : 'text-slate-500'
+                            }`}
+                          >
+                            {formatSmsPreview(latestMsg)}
+                          </p>
+                        ) : (
+                          <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600">
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            <span>Open inbox</span>
+                          </p>
+                        )}
+                      </div>
+                    </button>
 
                   <div className="flex items-center gap-1.5 shrink-0">
                     {renderDeviceCallButton(device)}
@@ -1710,7 +2439,8 @@ function PublicViewerApp() {
                   </div>
                 )}
               </div>
-            ))}
+            );
+            })}
           </div>
         )}
       </div>
@@ -1719,6 +2449,10 @@ function PublicViewerApp() {
 }
 
 export default function App() {
+  useEffect(() => {
+    initAudioUnlock();
+  }, []);
+
   const isHeadlessBroadcaster =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('headlessBroadcaster') === '1';

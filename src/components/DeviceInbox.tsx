@@ -22,12 +22,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import mpegts from 'mpegts.js';
 import {
   classifyFileKind,
   clearDeviceInbox,
   deleteDeviceMessage,
   formatFileSize,
-  loadMediaObjectUrl,
+  loadMediaAsset,
   MAX_MEDIA_FILE_BYTES,
   MAX_MESSAGE_TEXT_LENGTH,
   sendDeviceMediaMessage,
@@ -35,12 +36,22 @@ import {
   subscribeDeviceMessages,
   type DeviceMessage,
   type DeviceMessageSender,
+  type LoadedMediaAsset,
 } from '../lib/deviceInbox';
 
+import { FIRESTORE_QUOTA_MESSAGE, isFirestoreQuotaError } from '../lib/firebase';
 import {
   isNativeAndroidCapacitor,
   saveNativeMediaFile,
 } from '../lib/capacitorScreenBridge';
+import { playInboxPopSound } from '../lib/smsNotifier';
+
+if (typeof window !== 'undefined' && mpegts?.LoggingControl) {
+  mpegts.LoggingControl.enableDebug = false;
+  mpegts.LoggingControl.enableVerbose = false;
+  mpegts.LoggingControl.enableInfo = false;
+  mpegts.LoggingControl.enableWarn = false;
+}
 
 interface DeviceInboxProps {
   deviceId: string;
@@ -83,13 +94,140 @@ async function triggerDownload(
     }
   }
 
+  const downloadUrl =
+    url.includes('/api/media/') && !url.includes('download=1')
+      ? `${url}${url.includes('?') ? '&' : '?'}download=1`
+      : url;
+
   const a = document.createElement('a');
-  a.href = url;
+  a.href = downloadUrl;
   a.download = fileName || 'download';
   a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+}
+
+function VideoAttachmentPlayer({
+  asset,
+  message,
+  isMine,
+  onSaveFile,
+}: {
+  asset: LoadedMediaAsset;
+  message: DeviceMessage;
+  isMine: boolean;
+  onSaveFile: (url: string, fileName: string, mimeType: string) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [playbackUnsupported, setPlaybackUnsupported] = useState(false);
+
+  const shouldUseMpegTs = asset.container === 'mpegts' && mpegts.isSupported();
+
+  useEffect(() => {
+    setPlaybackUnsupported(false);
+    const videoEl = videoRef.current;
+    if (!videoEl || !shouldUseMpegTs) return;
+
+    let destroyed = false;
+    const player = mpegts.createPlayer(
+      {
+        type: 'mpegts',
+        isLive: false,
+        url: asset.url,
+      },
+      {
+        enableWorker: false,
+        lazyLoad: false,
+        enableStashBuffer: true,
+        fixAudioTimestampGap: true,
+      },
+    );
+
+    const handlePlayerError = () => {
+      if (!destroyed) {
+        setPlaybackUnsupported(true);
+      }
+    };
+
+    player.on(mpegts.Events.ERROR, handlePlayerError);
+    player.attachMediaElement(videoEl);
+    player.load();
+
+    return () => {
+      destroyed = true;
+      player.off(mpegts.Events.ERROR, handlePlayerError);
+      try {
+        player.pause();
+        player.unload();
+        player.detachMediaElement();
+        player.destroy();
+      } catch {
+        // Ignore cleanup errors on unmount
+      }
+    };
+  }, [asset.url, shouldUseMpegTs]);
+
+  const mseMissingForTs = asset.container === 'mpegts' && !mpegts.isSupported();
+
+  return (
+    <div className="space-y-1.5">
+      {playbackUnsupported || mseMissingForTs ? (
+        <div className="flex w-full max-w-[280px] sm:max-w-[340px] flex-col items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-6 text-center text-white">
+          <Film className="h-7 w-7 text-slate-300" />
+          <p className="text-xs text-slate-300">
+            This video format cannot preview inline. Tap Save to open it on your device.
+          </p>
+          <button
+            type="button"
+            onClick={() => onSaveFile(asset.url, message.fileName, asset.mimeType)}
+            className="mt-1 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Save Video</span>
+          </button>
+        </div>
+      ) : shouldUseMpegTs ? (
+        <video
+          key={`ts-${asset.url}`}
+          ref={videoRef}
+          controls
+          playsInline
+          preload="metadata"
+          onError={() => setPlaybackUnsupported(true)}
+          className="max-h-72 w-full max-w-[280px] sm:max-w-[340px] rounded-xl bg-black"
+        />
+      ) : (
+        <video
+          key={`std-${asset.url}`}
+          ref={videoRef}
+          src={asset.url}
+          controls
+          playsInline
+          preload="metadata"
+          onError={() => setPlaybackUnsupported(true)}
+          className="max-h-72 w-full max-w-[280px] sm:max-w-[340px] rounded-xl bg-black"
+        />
+      )}
+      <div
+        className={`flex items-center justify-between gap-3 text-[11px] tabular-nums ${
+          isMine ? 'text-blue-100' : 'text-slate-500'
+        }`}
+      >
+        <span className="truncate max-w-[180px]">
+          {message.fileName} · {formatFileSize(message.fileSize)}
+        </span>
+        <button
+          type="button"
+          onClick={() => onSaveFile(asset.url, message.fileName, asset.mimeType)}
+          className="inline-flex items-center gap-1 font-medium hover:underline cursor-pointer shrink-0"
+        >
+          <Download className="h-3.5 w-3.5" />
+          <span>Save</span>
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function MessageMediaAttachment({
@@ -105,27 +243,29 @@ function MessageMediaAttachment({
   onPreviewImage: (url: string, fileName: string, mimeType: string) => void;
   onSaveFile: (url: string, fileName: string, mimeType: string) => void;
 }) {
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [asset, setAsset] = useState<LoadedMediaAsset | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (message.status !== 'sent' || message.chunkCount <= 0) return;
+    if (message.status !== 'sent' || (!message.streamUrl && !message.mediaId && message.chunkCount <= 0)) {
+      return;
+    }
 
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
 
-    loadMediaObjectUrl(deviceId, message)
-      .then((url) => {
+    loadMediaAsset(deviceId, message)
+      .then((loaded) => {
         if (!cancelled) {
-          setObjectUrl(url);
+          setAsset(loaded);
           setLoading(false);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setLoadError('Failed to load media');
+          setLoadError('Failed to load media stream');
           setLoading(false);
         }
       });
@@ -133,7 +273,16 @@ function MessageMediaAttachment({
     return () => {
       cancelled = true;
     };
-  }, [deviceId, message]);
+  }, [
+    deviceId,
+    message.messageId,
+    message.status,
+    message.chunkCount,
+    message.streamUrl,
+    message.mediaId,
+    message.fileName,
+    message.mimeType,
+  ]);
 
   if (message.status === 'uploading') {
     return (
@@ -150,7 +299,7 @@ function MessageMediaAttachment({
     );
   }
 
-  if (loading && !objectUrl) {
+  if (loading && !asset) {
     return (
       <div
         className={`flex items-center gap-2.5 rounded-xl px-3 py-3 text-xs ${
@@ -165,7 +314,7 @@ function MessageMediaAttachment({
     );
   }
 
-  if (loadError || !objectUrl) {
+  if (loadError || !asset) {
     return (
       <div
         className={`flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs ${
@@ -183,11 +332,11 @@ function MessageMediaAttachment({
       <div className="space-y-1.5">
         <button
           type="button"
-          onClick={() => onPreviewImage(objectUrl, message.fileName, message.mimeType)}
+          onClick={() => onPreviewImage(asset.url, message.fileName, asset.mimeType)}
           className="block overflow-hidden rounded-xl bg-black/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
         >
           <img
-            src={objectUrl}
+            src={asset.url}
             alt={message.fileName || 'Image attachment'}
             className="max-h-72 w-full max-w-[280px] sm:max-w-[320px] object-cover"
           />
@@ -200,7 +349,7 @@ function MessageMediaAttachment({
           <span className="truncate max-w-[180px]">{message.fileName}</span>
           <button
             type="button"
-            onClick={() => onSaveFile(objectUrl, message.fileName, message.mimeType)}
+            onClick={() => onSaveFile(asset.url, message.fileName, asset.mimeType)}
             className="inline-flex items-center gap-1 font-medium hover:underline cursor-pointer shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
@@ -213,39 +362,19 @@ function MessageMediaAttachment({
 
   if (message.kind === 'video') {
     return (
-      <div className="space-y-1.5">
-        <video
-          src={objectUrl}
-          controls
-          playsInline
-          preload="metadata"
-          className="max-h-72 w-full max-w-[280px] sm:max-w-[340px] rounded-xl bg-black"
-        />
-        <div
-          className={`flex items-center justify-between gap-3 text-[11px] tabular-nums ${
-            isMine ? 'text-blue-100' : 'text-slate-500'
-          }`}
-        >
-          <span className="truncate max-w-[180px]">
-            {message.fileName} · {formatFileSize(message.fileSize)}
-          </span>
-          <button
-            type="button"
-            onClick={() => onSaveFile(objectUrl, message.fileName, message.mimeType)}
-            className="inline-flex items-center gap-1 font-medium hover:underline cursor-pointer shrink-0"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Save</span>
-          </button>
-        </div>
-      </div>
+      <VideoAttachmentPlayer
+        asset={asset}
+        message={message}
+        isMine={isMine}
+        onSaveFile={onSaveFile}
+      />
     );
   }
 
   if (message.kind === 'audio') {
     return (
       <div className="space-y-1.5 min-w-[220px] sm:min-w-[260px]">
-        <audio src={objectUrl} controls className="w-full h-10" />
+        <audio src={asset.url} controls className="w-full h-10" />
         <div
           className={`flex items-center justify-between gap-3 text-[11px] tabular-nums ${
             isMine ? 'text-blue-100' : 'text-slate-500'
@@ -256,7 +385,7 @@ function MessageMediaAttachment({
           </span>
           <button
             type="button"
-            onClick={() => onSaveFile(objectUrl, message.fileName, message.mimeType)}
+            onClick={() => onSaveFile(asset.url, message.fileName, asset.mimeType)}
             className="inline-flex items-center gap-1 font-medium hover:underline cursor-pointer shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
@@ -270,7 +399,7 @@ function MessageMediaAttachment({
   return (
     <button
       type="button"
-      onClick={() => onSaveFile(objectUrl, message.fileName, message.mimeType)}
+      onClick={() => onSaveFile(asset.url, message.fileName, asset.mimeType)}
       className={`flex w-full min-w-[210px] items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
         isMine
           ? 'bg-blue-700/60 hover:bg-blue-700/80 text-white'
@@ -374,27 +503,55 @@ export function DeviceInbox({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const prevCountRef = useRef(0);
+  const baselineLoadedRef = useRef(false);
+  const seenIncomingIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setMessages([]);
     setLoadingList(true);
     setErrorBanner(null);
     prevCountRef.current = 0;
+    baselineLoadedRef.current = false;
+    seenIncomingIdsRef.current.clear();
 
     const unsub = subscribeDeviceMessages(
       deviceId,
       (list) => {
+        const incomingSent = list.filter(
+          (m) => m.sender !== viewerRole && m.status === 'sent',
+        );
+        if (!baselineLoadedRef.current) {
+          baselineLoadedRef.current = true;
+          for (const m of incomingSent) {
+            seenIncomingIdsRef.current.add(m.messageId);
+          }
+        } else {
+          let hasNewIncoming = false;
+          for (const m of incomingSent) {
+            if (!seenIncomingIdsRef.current.has(m.messageId)) {
+              seenIncomingIdsRef.current.add(m.messageId);
+              hasNewIncoming = true;
+            }
+          }
+          if (hasNewIncoming && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            playInboxPopSound();
+          }
+        }
         setMessages(list);
         setLoadingList(false);
       },
-      () => {
+      (err) => {
         setLoadingList(false);
-        setErrorBanner('Unable to sync messages right now.');
+        setErrorBanner(
+          isFirestoreQuotaError(err)
+            ? FIRESTORE_QUOTA_MESSAGE
+            : 'Unable to sync messages right now.',
+        );
       },
     );
 
     return () => unsub();
-  }, [deviceId]);
+  }, [deviceId, viewerRole]);
 
   useEffect(() => {
     if (messages.length > prevCountRef.current) {
@@ -413,7 +570,7 @@ export function DeviceInbox({
         const kind = classifyFileKind(file.name, file.type);
         if (kind !== 'image') {
           setErrorBanner(
-            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 15 MB.`,
+            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 50 MB.`,
           );
           continue;
         }
@@ -453,11 +610,12 @@ export function DeviceInbox({
               file,
               i === 0 ? caption : undefined,
               (pct) => setUploadPercent(pct),
+              deviceName,
             );
           }
         } else {
           setTextInput('');
-          await sendDeviceTextMessage(deviceId, viewerRole, trimmedText);
+          await sendDeviceTextMessage(deviceId, viewerRole, trimmedText, deviceName);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to send message.';
@@ -467,7 +625,7 @@ export function DeviceInbox({
         setUploadPercent(null);
       }
     },
-    [deviceId, sending, stagedFiles, textInput, viewerRole],
+    [deviceId, deviceName, sending, stagedFiles, textInput, viewerRole],
   );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -577,7 +735,7 @@ export function DeviceInbox({
         <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-blue-600/10 backdrop-blur-[2px] border-2 border-dashed border-blue-600">
           <div className="rounded-2xl bg-white px-6 py-4 text-center shadow-lg">
             <p className="text-sm font-semibold text-slate-900">Drop photo, video, or file to send</p>
-            <p className="mt-1 text-xs text-slate-500">Up to 15 MB per file</p>
+            <p className="mt-1 text-xs text-slate-500">Up to 50 MB per file</p>
           </div>
         </div>
       )}

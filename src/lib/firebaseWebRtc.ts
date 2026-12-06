@@ -1,19 +1,7 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  type Unsubscribe,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
-import { clearDeviceInbox } from './deviceInbox';
+import { apiFetchJson } from './apiBase';
+import { subscribeRealtimeEvents } from './realtimeClient';
+
+export type Unsubscribe = () => void;
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -38,6 +26,27 @@ export function generatePeerId(): string {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 24);
 }
 
+interface ServerRoomViewer {
+  roomId: string;
+  viewerId: string;
+  status: 'waiting' | 'offered' | 'connected' | 'closed';
+  offerSdp?: string;
+  answerSdp?: string;
+}
+
+interface ServerIceCandidate {
+  candidateId: string;
+  candidate: string;
+  sdpMid?: string;
+  sdpMLineIndex?: number;
+}
+
+interface ServerScreenRoom {
+  roomCode: string;
+  broadcasterId: string;
+  status: 'live' | 'ended';
+}
+
 export interface BroadcasterSession {
   roomCode: string;
   replaceAudioTrack: (track: MediaStreamTrack | null) => Promise<void>;
@@ -59,95 +68,55 @@ export async function startFirestoreBroadcast(
 
   const roomCode = generateRoomCode();
   const broadcasterId = generatePeerId();
-  const roomPath = `screen_rooms/${roomCode}`;
-  const roomRef = doc(db, 'screen_rooms', roomCode);
-  const latestRef = doc(db, 'active_broadcast', 'latest');
 
-  try {
-    await setDoc(roomRef, {
-      roomCode,
-      broadcasterId,
-      status: 'live',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, roomPath);
-  }
-
-  try {
-    await setDoc(latestRef, {
-      roomId: roomCode,
-      broadcasterId,
-      status: 'live',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'active_broadcast/latest');
-  }
+  await apiFetchJson('/api/rooms', {
+    method: 'POST',
+    body: JSON.stringify({ roomCode, broadcasterId }),
+  });
 
   const peers = new Map<string, RTCPeerConnection>();
   const audioSenders = new Map<string, RTCRtpSender>();
-  const viewerUnsubs = new Map<string, Unsubscribe[]>();
   const handledAnswers = new Set<string>();
   const offeredViewers = new Set<string>();
+  const appliedAnswerCandidates = new Set<string>();
   let currentAudioTrack: MediaStreamTrack | null = stream.getAudioTracks()[0] ?? null;
   let stopped = false;
 
-  const viewersColPath = `screen_rooms/${roomCode}/viewers`;
-  const viewersColRef = collection(db, 'screen_rooms', roomCode, 'viewers');
-  const viewersQuery = query(viewersColRef, where('roomId', '==', roomCode), limit(50));
-
-  const unsubViewers = onSnapshot(
-    viewersQuery,
-    (snapshot) => {
-      if (stopped) return;
-
-      for (const change of snapshot.docChanges()) {
-        const viewerId = change.doc.id;
-        const data = change.doc.data() as {
-          status?: string;
-          answerSdp?: string;
-        };
-
-        if (data.status === 'waiting' && !offeredViewers.has(viewerId)) {
-          offeredViewers.add(viewerId);
-          void setupPeerForViewer(viewerId);
-        } else if (data.status === 'connected' && data.answerSdp && !handledAnswers.has(viewerId)) {
-          const pc = peers.get(viewerId);
-          if (pc) {
-            handledAnswers.add(viewerId);
-            void pc.setRemoteDescription(
-              new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp }),
-            );
-          }
-        } else if (data.status === 'closed') {
-          cleanupViewer(viewerId);
-        }
-      }
-    },
-    (error) => {
-      opts.onError?.(error);
-      handleFirestoreError(error, OperationType.LIST, viewersColPath);
-    },
-  );
-
-  function cleanupViewer(viewerId: string): void {
+  const cleanupViewer = (viewerId: string): void => {
     audioSenders.delete(viewerId);
     const pc = peers.get(viewerId);
     if (pc) {
       pc.close();
       peers.delete(viewerId);
     }
-    const unsubs = viewerUnsubs.get(viewerId);
-    if (unsubs) {
-      for (const unsub of unsubs) unsub();
-      viewerUnsubs.delete(viewerId);
-    }
     opts.onRemoteAudioRemoved?.(viewerId);
-  }
+  };
 
-  async function setupPeerForViewer(viewerId: string): Promise<void> {
+  const syncAnswerCandidates = async (viewerId: string, pc: RTCPeerConnection): Promise<void> => {
+    if (stopped) return;
+    try {
+      const data = await apiFetchJson<{ candidates: ServerIceCandidate[] }>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/viewers/${encodeURIComponent(viewerId)}/candidates?role=answer`,
+      );
+      for (const item of data.candidates || []) {
+        if (!item.candidate || appliedAnswerCandidates.has(item.candidateId)) continue;
+        appliedAnswerCandidates.add(item.candidateId);
+        void pc
+          .addIceCandidate(
+            new RTCIceCandidate({
+              candidate: item.candidate,
+              sdpMid: item.sdpMid ?? null,
+              sdpMLineIndex: item.sdpMLineIndex ?? null,
+            }),
+          )
+          .catch(() => {});
+      }
+    } catch {
+      // Ignore transient candidate fetch errors
+    }
+  };
+
+  const setupPeerForViewer = async (viewerId: string): Promise<void> => {
     if (stopped) return;
     const pc = new RTCPeerConnection(ICE_SERVERS);
     peers.set(viewerId, pc);
@@ -204,87 +173,97 @@ export async function startFirestoreBroadcast(
       }
     };
 
-    const offerCandidatesRef = collection(
-      db,
-      'screen_rooms',
-      roomCode,
-      'viewers',
-      viewerId,
-      'offerCandidates',
-    );
-    const offerCandPath = `screen_rooms/${roomCode}/viewers/${viewerId}/offerCandidates`;
-
     pc.onicecandidate = (event) => {
       if (!event.candidate || !event.candidate.candidate || stopped) return;
-      const candId = generatePeerId();
       const candJson = event.candidate.toJSON();
-      void setDoc(doc(offerCandidatesRef, candId), {
-        roomId: roomCode,
-        viewerId,
-        candidate: candJson.candidate || '',
-        ...(candJson.sdpMid !== null && candJson.sdpMid !== undefined
-          ? { sdpMid: candJson.sdpMid }
-          : {}),
-        ...(candJson.sdpMLineIndex !== null && candJson.sdpMLineIndex !== undefined
-          ? { sdpMLineIndex: candJson.sdpMLineIndex }
-          : {}),
-        createdAt: serverTimestamp(),
-      }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `${offerCandPath}/${candId}`));
+      void apiFetchJson(
+        `/api/rooms/${encodeURIComponent(roomCode)}/viewers/${encodeURIComponent(viewerId)}/candidates`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            role: 'offer',
+            candidateId: generatePeerId(),
+            candidate: candJson.candidate || '',
+            ...(candJson.sdpMid !== null && candJson.sdpMid !== undefined
+              ? { sdpMid: candJson.sdpMid }
+              : {}),
+            ...(candJson.sdpMLineIndex !== null && candJson.sdpMLineIndex !== undefined
+              ? { sdpMLineIndex: candJson.sdpMLineIndex }
+              : {}),
+          }),
+        },
+      ).catch(() => {});
     };
-
-    const answerCandidatesRef = collection(
-      db,
-      'screen_rooms',
-      roomCode,
-      'viewers',
-      viewerId,
-      'answerCandidates',
-    );
-    const answerCandPath = `screen_rooms/${roomCode}/viewers/${viewerId}/answerCandidates`;
-    const answerCandidatesQuery = query(answerCandidatesRef, where('viewerId', '==', viewerId), limit(100));
-
-    const unsubAnswerCands = onSnapshot(
-      answerCandidatesQuery,
-      (candSnap) => {
-        for (const change of candSnap.docChanges()) {
-          if (change.type === 'added') {
-            const d = change.doc.data() as {
-              candidate?: string;
-              sdpMid?: string;
-              sdpMLineIndex?: number;
-            };
-            if (d.candidate) {
-              void pc
-                .addIceCandidate(
-                  new RTCIceCandidate({
-                    candidate: d.candidate,
-                    sdpMid: d.sdpMid ?? null,
-                    sdpMLineIndex: d.sdpMLineIndex ?? null,
-                  }),
-                )
-                .catch(() => {});
-            }
-          }
-        }
-      },
-      (error) => handleFirestoreError(error, OperationType.LIST, answerCandPath),
-    );
-
-    viewerUnsubs.set(viewerId, [unsubAnswerCands]);
 
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      const viewerDocPath = `screen_rooms/${roomCode}/viewers/${viewerId}`;
-      await updateDoc(doc(db, 'screen_rooms', roomCode, 'viewers', viewerId), {
-        offerSdp: offer.sdp || '',
-        status: 'offered',
-        updatedAt: serverTimestamp(),
-      }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, viewerDocPath));
+      await apiFetchJson(
+        `/api/rooms/${encodeURIComponent(roomCode)}/viewers/${encodeURIComponent(viewerId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            offerSdp: offer.sdp || '',
+            status: 'offered',
+          }),
+        },
+      );
     } catch (err) {
       opts.onError?.(err);
     }
-  }
+  };
+
+  const syncViewers = async () => {
+    if (stopped) return;
+    try {
+      const data = await apiFetchJson<{ viewers: ServerRoomViewer[] }>(
+        `/api/rooms/${encodeURIComponent(roomCode)}/viewers`,
+      );
+      if (stopped) return;
+      for (const viewer of data.viewers || []) {
+        if (viewer.status === 'waiting' && !offeredViewers.has(viewer.viewerId)) {
+          offeredViewers.add(viewer.viewerId);
+          void setupPeerForViewer(viewer.viewerId);
+        } else if (
+          viewer.status === 'connected' &&
+          viewer.answerSdp &&
+          !handledAnswers.has(viewer.viewerId)
+        ) {
+          const pc = peers.get(viewer.viewerId);
+          if (pc) {
+            handledAnswers.add(viewer.viewerId);
+            void pc.setRemoteDescription(
+              new RTCSessionDescription({ type: 'answer', sdp: viewer.answerSdp }),
+            );
+            void syncAnswerCandidates(viewer.viewerId, pc);
+          }
+        } else if (viewer.status === 'closed') {
+          cleanupViewer(viewer.viewerId);
+        }
+      }
+    } catch (err) {
+      opts.onError?.(err);
+    }
+  };
+
+  const unsubWs = subscribeRealtimeEvents(
+    (evt) => {
+      if (stopped || evt.roomCode !== roomCode) return;
+      if (evt.type === 'room:changed') {
+        void syncViewers();
+      } else if (evt.type === 'room:candidate' && evt.role === 'answer' && evt.viewerId) {
+        const pc = peers.get(evt.viewerId);
+        if (pc) {
+          void syncAnswerCandidates(evt.viewerId, pc);
+        }
+      }
+    },
+    () => {
+      void syncViewers();
+    },
+  );
+
+  void syncViewers();
 
   return {
     roomCode,
@@ -297,30 +276,14 @@ export async function startFirestoreBroadcast(
     stop: async () => {
       if (stopped) return;
       stopped = true;
-      unsubViewers();
+      unsubWs();
       for (const viewerId of [...peers.keys()]) {
         cleanupViewer(viewerId);
       }
-
-      try {
-        await updateDoc(roomRef, {
-          status: 'ended',
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, roomPath);
-      }
-
-      try {
-        await updateDoc(latestRef, {
-          roomId: roomCode,
-          broadcasterId,
-          status: 'ended',
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, 'active_broadcast/latest');
-      }
+      await apiFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'ended' }),
+      }).catch(() => {});
     },
   };
 }
@@ -348,17 +311,22 @@ export async function connectFirestoreViewer(
       disconnect: async () => {},
     };
   }
-  const roomPath = `screen_rooms/${normalizedCode}`;
-  const roomRef = doc(db, 'screen_rooms', normalizedCode);
 
-  let roomSnap;
+  let room: ServerScreenRoom | null = null;
   try {
-    roomSnap = await getDoc(roomRef);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, roomPath);
+    const res = await apiFetchJson<{ room: ServerScreenRoom }>(
+      `/api/rooms/${encodeURIComponent(normalizedCode)}`,
+    );
+    room = res.room;
+  } catch {
+    callbacks.onNotFound();
+    return {
+      setLocalAudioTrack: async () => {},
+      disconnect: async () => {},
+    };
   }
 
-  if (!roomSnap.exists() || roomSnap.data()?.status !== 'live') {
+  if (!room || room.status === 'ended') {
     callbacks.onNotFound();
     return {
       setLocalAudioTrack: async () => {},
@@ -367,15 +335,21 @@ export async function connectFirestoreViewer(
   }
 
   const viewerId = generatePeerId();
-  const viewerDocPath = `screen_rooms/${normalizedCode}/viewers/${viewerId}`;
-  const viewerRef = doc(db, 'screen_rooms', normalizedCode, 'viewers', viewerId);
-
   const pc = new RTCPeerConnection(ICE_SERVERS);
-  const inboundStream = new MediaStream();
-  let audioTransceiver: RTCRtpTransceiver | null = null;
-  let pendingLocalAudioTrack: MediaStreamTrack | null = callbacks.getLocalAudioTrack?.() ?? null;
-  let disconnected = false;
-  let handledOffer = false;
+  const remoteStream = new MediaStream();
+  let closed = false;
+  let answerSent = false;
+  let localAudioSender: RTCRtpSender | null = null;
+  const appliedOfferCandidates = new Set<string>();
+
+  const initialTrack = callbacks.getLocalAudioTrack?.() ?? null;
+  if (initialTrack) {
+    localAudioSender = pc.addTrack(initialTrack, new MediaStream([initialTrack]));
+  } else {
+    const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+    localAudioSender = audioTransceiver.sender;
+  }
+  pc.addTransceiver('video', { direction: 'recvonly' });
 
   pc.ontrack = (event) => {
     const receiver = event.receiver as RTCRtpReceiver & {
@@ -388,192 +362,149 @@ export async function connectFirestoreViewer(
         // Ignore unsupported hint
       }
     }
-    if (!inboundStream.getTracks().some((t) => t.id === event.track.id)) {
-      inboundStream.addTrack(event.track);
-    }
-    callbacks.onStream(inboundStream);
-  };
 
-  pc.onconnectionstatechange = () => {
-    if (!disconnected && pc.connectionState === 'failed') {
-      callbacks.onEnded();
+    if (!remoteStream.getTracks().some((t) => t.id === event.track.id)) {
+      remoteStream.addTrack(event.track);
     }
+    callbacks.onStream(remoteStream);
   };
-
-  const answerCandidatesRef = collection(
-    db,
-    'screen_rooms',
-    normalizedCode,
-    'viewers',
-    viewerId,
-    'answerCandidates',
-  );
-  const answerCandPath = `screen_rooms/${normalizedCode}/viewers/${viewerId}/answerCandidates`;
 
   pc.onicecandidate = (event) => {
-    if (!event.candidate || !event.candidate.candidate || disconnected) return;
-    const candId = generatePeerId();
+    if (!event.candidate || !event.candidate.candidate || closed) return;
     const candJson = event.candidate.toJSON();
-    void setDoc(doc(answerCandidatesRef, candId), {
-      roomId: normalizedCode,
-      viewerId,
-      candidate: candJson.candidate || '',
-      ...(candJson.sdpMid !== null && candJson.sdpMid !== undefined
-        ? { sdpMid: candJson.sdpMid }
-        : {}),
-      ...(candJson.sdpMLineIndex !== null && candJson.sdpMLineIndex !== undefined
-        ? { sdpMLineIndex: candJson.sdpMLineIndex }
-        : {}),
-      createdAt: serverTimestamp(),
-    }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `${answerCandPath}/${candId}`));
+    void apiFetchJson(
+      `/api/rooms/${encodeURIComponent(normalizedCode)}/viewers/${encodeURIComponent(viewerId)}/candidates`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          role: 'answer',
+          candidateId: generatePeerId(),
+          candidate: candJson.candidate || '',
+          ...(candJson.sdpMid !== null && candJson.sdpMid !== undefined
+            ? { sdpMid: candJson.sdpMid }
+            : {}),
+          ...(candJson.sdpMLineIndex !== null && candJson.sdpMLineIndex !== undefined
+            ? { sdpMLineIndex: candJson.sdpMLineIndex }
+            : {}),
+        }),
+      },
+    ).catch(() => {});
   };
 
-  try {
-    await setDoc(viewerRef, {
-      roomId: normalizedCode,
-      viewerId,
-      status: 'waiting',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    pc.close();
-    handleFirestoreError(err, OperationType.CREATE, viewerDocPath);
-  }
+  await apiFetchJson(`/api/rooms/${encodeURIComponent(normalizedCode)}/viewers`, {
+    method: 'POST',
+    body: JSON.stringify({ viewerId }),
+  });
 
-  const unsubRoom = onSnapshot(
-    roomRef,
-    (snap) => {
-      if (!snap.exists() || snap.data()?.status === 'ended') {
-        callbacks.onEnded();
+  const syncOfferCandidates = async () => {
+    if (closed) return;
+    try {
+      const data = await apiFetchJson<{ candidates: ServerIceCandidate[] }>(
+        `/api/rooms/${encodeURIComponent(normalizedCode)}/viewers/${encodeURIComponent(viewerId)}/candidates?role=offer`,
+      );
+      for (const item of data.candidates || []) {
+        if (!item.candidate || appliedOfferCandidates.has(item.candidateId)) continue;
+        appliedOfferCandidates.add(item.candidateId);
+        void pc
+          .addIceCandidate(
+            new RTCIceCandidate({
+              candidate: item.candidate,
+              sdpMid: item.sdpMid ?? null,
+              sdpMLineIndex: item.sdpMLineIndex ?? null,
+            }),
+          )
+          .catch(() => {});
       }
-    },
-    (err) => {
-      callbacks.onError(err);
-      handleFirestoreError(err, OperationType.GET, roomPath);
-    },
-  );
+    } catch {
+      // Ignore transient candidate fetch errors
+    }
+  };
 
-  const offerCandidatesRef = collection(
-    db,
-    'screen_rooms',
-    normalizedCode,
-    'viewers',
-    viewerId,
-    'offerCandidates',
-  );
-  const offerCandPath = `screen_rooms/${normalizedCode}/viewers/${viewerId}/offerCandidates`;
-  const offerCandidatesQuery = query(offerCandidatesRef, where('viewerId', '==', viewerId), limit(100));
-
-  const unsubOfferCands = onSnapshot(
-    offerCandidatesQuery,
-    (candSnap) => {
-      for (const change of candSnap.docChanges()) {
-        if (change.type === 'added') {
-          const d = change.doc.data() as {
-            candidate?: string;
-            sdpMid?: string;
-            sdpMLineIndex?: number;
-          };
-          if (d.candidate) {
-            void pc
-              .addIceCandidate(
-                new RTCIceCandidate({
-                  candidate: d.candidate,
-                  sdpMid: d.sdpMid ?? null,
-                  sdpMLineIndex: d.sdpMLineIndex ?? null,
-                }),
-              )
-              .catch(() => {});
-          }
+  const syncRoomAndOffer = async () => {
+    if (closed) return;
+    try {
+      const roomRes = await apiFetchJson<{ room: ServerScreenRoom }>(
+        `/api/rooms/${encodeURIComponent(normalizedCode)}`,
+      );
+      if (roomRes.room?.status === 'ended') {
+        if (!closed) {
+          closed = true;
+          unsubWs();
+          pc.close();
+          callbacks.onEnded();
         }
+        return;
       }
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, offerCandPath),
-  );
 
-  const unsubViewer = onSnapshot(
-    viewerRef,
-    async (snap) => {
-      if (disconnected || !snap.exists()) return;
-      const data = snap.data() as { status?: string; offerSdp?: string };
-      if (data.status === 'offered' && data.offerSdp && !handledOffer) {
-        handledOffer = true;
-        try {
+      if (!answerSent) {
+        const viewersRes = await apiFetchJson<{ viewers: ServerRoomViewer[] }>(
+          `/api/rooms/${encodeURIComponent(normalizedCode)}/viewers`,
+        );
+        const selfViewer = (viewersRes.viewers || []).find((v) => v.viewerId === viewerId);
+        if (selfViewer && selfViewer.status === 'offered' && selfViewer.offerSdp) {
+          answerSent = true;
           await pc.setRemoteDescription(
-            new RTCSessionDescription({ type: 'offer', sdp: data.offerSdp }),
+            new RTCSessionDescription({ type: 'offer', sdp: selfViewer.offerSdp }),
           );
-
-          audioTransceiver =
-            pc
-              .getTransceivers()
-              .find(
-                (t) =>
-                  t.receiver.track?.kind === 'audio' ||
-                  t.sender.track?.kind === 'audio',
-              ) ?? null;
-
-          if (audioTransceiver) {
-            if (
-              audioTransceiver.direction === 'recvonly' ||
-              audioTransceiver.direction === 'inactive'
-            ) {
-              audioTransceiver.direction = 'sendrecv';
-            }
-            const trackToSend = callbacks.getLocalAudioTrack?.() ?? pendingLocalAudioTrack;
-            if (trackToSend) {
-              await audioTransceiver.sender.replaceTrack(trackToSend).catch(() => {});
-            }
-          }
-
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
-          await updateDoc(viewerRef, {
-            answerSdp: answer.sdp || '',
-            status: 'connected',
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          callbacks.onError(err);
+          await apiFetchJson(
+            `/api/rooms/${encodeURIComponent(normalizedCode)}/viewers/${encodeURIComponent(viewerId)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                answerSdp: answer.sdp || '',
+                status: 'connected',
+              }),
+            },
+          );
+          await syncOfferCandidates();
         }
       }
+    } catch (err) {
+      if (!closed) {
+        callbacks.onError(err);
+      }
+    }
+  };
+
+  const unsubWs = subscribeRealtimeEvents(
+    (evt) => {
+      if (closed || evt.roomCode !== normalizedCode) return;
+      if (evt.type === 'room:changed') {
+        void syncRoomAndOffer();
+      } else if (
+        evt.type === 'room:candidate' &&
+        evt.role === 'offer' &&
+        evt.viewerId === viewerId
+      ) {
+        void syncOfferCandidates();
+      }
     },
-    (err) => {
-      callbacks.onError(err);
-      handleFirestoreError(err, OperationType.GET, viewerDocPath);
+    () => {
+      void syncRoomAndOffer();
     },
   );
+
+  void syncRoomAndOffer();
 
   return {
     setLocalAudioTrack: async (track: MediaStreamTrack | null) => {
-      pendingLocalAudioTrack = track;
-      if (disconnected || !audioTransceiver) return;
-      if (
-        audioTransceiver.direction === 'recvonly' ||
-        audioTransceiver.direction === 'inactive'
-      ) {
-        audioTransceiver.direction = 'sendrecv';
-      }
-      await audioTransceiver.sender.replaceTrack(track).catch(() => {});
+      if (closed || !localAudioSender) return;
+      await localAudioSender.replaceTrack(track).catch(() => {});
     },
     disconnect: async () => {
-      if (disconnected) return;
-      disconnected = true;
-      unsubRoom();
-      unsubOfferCands();
-      unsubViewer();
+      if (closed) return;
+      closed = true;
+      unsubWs();
       pc.close();
-      try {
-        const latestRoom = await getDoc(roomRef);
-        if (latestRoom.exists() && latestRoom.data()?.status === 'live') {
-          await updateDoc(viewerRef, {
-            status: 'closed',
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } catch {
-        // Room already ended
-      }
+      await apiFetchJson(
+        `/api/rooms/${encodeURIComponent(normalizedCode)}/viewers/${encodeURIComponent(viewerId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'closed' }),
+        },
+      ).catch(() => {});
     },
   };
 }
@@ -597,31 +528,10 @@ export interface DeviceProfile {
 }
 
 export async function registerDeviceProfile(deviceId: string, name: string): Promise<void> {
-  const path = `devices/${deviceId}`;
-  const ref = doc(db, 'devices', deviceId);
-
-  try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        deviceId,
-        name: name.slice(0, 80),
-        scope: 'chatmeet',
-        callState: 'idle',
-        activeRoomId: '',
-        callId: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, {
-        name: name.slice(0, 80),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  await apiFetchJson('/api/devices/register', {
+    method: 'POST',
+    body: JSON.stringify({ deviceId, name }),
+  });
 }
 
 export async function updateDeviceCallState(
@@ -633,38 +543,16 @@ export async function updateDeviceCallState(
     name?: string;
   },
 ): Promise<void> {
-  const path = `devices/${deviceId}`;
-  const ref = doc(db, 'devices', deviceId);
-
-  const payload: Record<string, unknown> = {
-    callState: patch.callState,
-    updatedAt: serverTimestamp(),
-  };
-  if (patch.activeRoomId !== undefined) {
-    payload.activeRoomId = patch.activeRoomId;
-  }
-  if (patch.callId !== undefined) {
-    payload.callId = patch.callId;
-  }
-  if (patch.name !== undefined) {
-    payload.name = patch.name.slice(0, 80);
-  }
-
-  try {
-    await updateDoc(ref, payload);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+  await apiFetchJson(`/api/devices/${encodeURIComponent(deviceId)}/call-state`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
 }
 
 export async function deleteDeviceProfile(deviceId: string): Promise<void> {
-  await clearDeviceInbox(deviceId);
-  const path = `devices/${deviceId}`;
-  try {
-    await deleteDoc(doc(db, 'devices', deviceId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+  await apiFetchJson(`/api/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function subscribeDeviceProfile(
@@ -672,113 +560,152 @@ export function subscribeDeviceProfile(
   onUpdate: (profile: DeviceProfile | null) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  const path = `devices/${deviceId}`;
-  const ref = doc(db, 'devices', deviceId);
-  return onSnapshot(
-    ref,
-    (snap) => {
-      if (!snap.exists()) {
-        onUpdate(null);
-        return;
+  let cancelled = false;
+  let fetching = false;
+  let dirty = false;
+
+  const refresh = async () => {
+    if (cancelled) return;
+    if (fetching) {
+      dirty = true;
+      return;
+    }
+    fetching = true;
+    try {
+      const res = await apiFetchJson<{ device: DeviceProfile }>(
+        `/api/devices/${encodeURIComponent(deviceId)}`,
+      );
+      if (!cancelled) {
+        onUpdate(res.device ?? null);
       }
-      const d = snap.data() as {
-        deviceId?: string;
-        name?: string;
-        scope?: 'chatmeet';
-        callState?: DeviceCallState;
-        activeRoomId?: string;
-        callId?: string;
-        updatedAt?: { toMillis?: () => number };
-      };
-      onUpdate({
-        deviceId: d.deviceId || deviceId,
-        name: d.name || 'Israt Jahan',
-        scope: d.scope || 'chatmeet',
-        callState: d.callState || 'idle',
-        activeRoomId: d.activeRoomId || '',
-        callId: d.callId || '',
-        updatedAtMs: d.updatedAt?.toMillis?.() ?? 0,
-      });
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('not found')) {
+        if (!cancelled) onUpdate(null);
+      } else if (!cancelled) {
+        onError?.(err);
+      }
+    } finally {
+      fetching = false;
+      if (dirty && !cancelled) {
+        dirty = false;
+        void refresh();
+      }
+    }
+  };
+
+  void refresh();
+
+  const unsubWs = subscribeRealtimeEvents(
+    (evt) => {
+      if (
+        (evt.type === 'device:changed' || evt.type === 'devices:changed') &&
+        (!evt.deviceId || evt.deviceId === deviceId)
+      ) {
+        void refresh();
+      }
     },
-    (err) => {
-      onError?.(err);
-      handleFirestoreError(err, OperationType.GET, path);
+    () => {
+      void refresh();
     },
   );
+
+  return () => {
+    cancelled = true;
+    unsubWs();
+  };
 }
 
 export function subscribeAllDevices(
   onUpdate: (devices: DeviceProfile[]) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  const devicesCol = collection(db, 'devices');
-  const q = query(devicesCol, where('scope', '==', 'chatmeet'), limit(50));
+  let cancelled = false;
+  let fetching = false;
+  let dirty = false;
 
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list: DeviceProfile[] = snap.docs.map((docSnap) => {
-        const d = docSnap.data() as {
-          deviceId?: string;
-          name?: string;
-          scope?: 'chatmeet';
-          callState?: DeviceCallState;
-          activeRoomId?: string;
-          callId?: string;
-          updatedAt?: { toMillis?: () => number };
-        };
-        return {
-          deviceId: d.deviceId || docSnap.id,
-          name: d.name || 'Israt Jahan',
-          scope: d.scope || 'chatmeet',
-          callState: d.callState || 'idle',
-          activeRoomId: d.activeRoomId || '',
-          callId: d.callId || '',
-          updatedAtMs: d.updatedAt?.toMillis?.() ?? 0,
-        };
-      });
+  const refresh = async () => {
+    if (cancelled) return;
+    if (fetching) {
+      dirty = true;
+      return;
+    }
+    fetching = true;
+    try {
+      const res = await apiFetchJson<{ devices: DeviceProfile[] }>('/api/devices');
+      if (!cancelled) {
+        onUpdate(Array.isArray(res.devices) ? res.devices : []);
+      }
+    } catch (err) {
+      if (!cancelled) {
+        onError?.(err);
+      }
+    } finally {
+      fetching = false;
+      if (dirty && !cancelled) {
+        dirty = false;
+        void refresh();
+      }
+    }
+  };
 
-      list.sort((a, b) => {
-        const rank = (s: DeviceCallState) =>
-          s === 'calling_web' ? 0 : s === 'live' ? 1 : s === 'ringing_device' ? 2 : 3;
-        const rDiff = rank(a.callState) - rank(b.callState);
-        if (rDiff !== 0) return rDiff;
-        return b.updatedAtMs - a.updatedAtMs;
-      });
+  void refresh();
 
-      onUpdate(list);
+  const unsubWs = subscribeRealtimeEvents(
+    (evt) => {
+      if (evt.type === 'devices:changed' || evt.type === 'device:changed') {
+        void refresh();
+      }
     },
-    (err) => {
-      onError?.(err);
-      handleFirestoreError(err, OperationType.LIST, 'devices');
+    () => {
+      void refresh();
     },
   );
+
+  return () => {
+    cancelled = true;
+    unsubWs();
+  };
 }
 
 export function subscribeLatestBroadcast(
   onUpdate: (data: { roomId: string; status: 'live' | 'ended' } | null) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  const latestRef = doc(db, 'active_broadcast', 'latest');
-  return onSnapshot(
-    latestRef,
-    (snap) => {
-      if (!snap.exists()) {
-        onUpdate(null);
-        return;
+  let cancelled = false;
+
+  const refresh = async () => {
+    if (cancelled) return;
+    try {
+      const res = await apiFetchJson<{
+        activeBroadcast: { roomId: string; status: 'live' | 'ended' } | null;
+      }>('/api/active-broadcast');
+      if (!cancelled) {
+        onUpdate(res.activeBroadcast ?? null);
       }
-      const data = snap.data() as { roomId?: string; status?: 'live' | 'ended' };
-      if (data.roomId && data.status) {
-        onUpdate({ roomId: data.roomId, status: data.status });
-      } else {
-        onUpdate(null);
+    } catch (err) {
+      if (!cancelled) {
+        onError?.(err);
+      }
+    }
+  };
+
+  void refresh();
+
+  const unsubWs = subscribeRealtimeEvents(
+    (evt) => {
+      if (evt.type === 'active_broadcast:changed') {
+        void refresh();
       }
     },
-    (err) => {
-      onError?.(err);
-      handleFirestoreError(err, OperationType.GET, 'active_broadcast/latest');
+    () => {
+      void refresh();
     },
   );
+
+  return () => {
+    cancelled = true;
+    unsubWs();
+  };
 }
 
 export type CallSignalStatus = 'idle' | 'ringing' | 'accepted' | 'declined' | 'cancelled';
@@ -790,54 +717,55 @@ export interface CallSignalData {
 
 export async function ringAppDevice(): Promise<string> {
   const callId = generatePeerId();
-  const callRef = doc(db, 'call_signals', 'latest');
-  try {
-    await setDoc(callRef, {
-      callId,
-      status: 'ringing',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'call_signals/latest');
-  }
+  await apiFetchJson('/api/call-signal', {
+    method: 'PUT',
+    body: JSON.stringify({ callId, status: 'ringing' }),
+  });
   return callId;
 }
 
 export async function updateCallSignal(callId: string, status: CallSignalStatus): Promise<void> {
-  const callRef = doc(db, 'call_signals', 'latest');
-  try {
-    await setDoc(callRef, {
-      callId,
-      status,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'call_signals/latest');
-  }
+  await apiFetchJson('/api/call-signal', {
+    method: 'PUT',
+    body: JSON.stringify({ callId, status }),
+  });
 }
 
 export function subscribeCallSignal(
   onUpdate: (data: CallSignalData | null) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  const callRef = doc(db, 'call_signals', 'latest');
-  return onSnapshot(
-    callRef,
-    (snap) => {
-      if (!snap.exists()) {
-        onUpdate(null);
-        return;
+  let cancelled = false;
+
+  const refresh = async () => {
+    if (cancelled) return;
+    try {
+      const res = await apiFetchJson<{ callSignal: CallSignalData | null }>('/api/call-signal');
+      if (!cancelled) {
+        onUpdate(res.callSignal ?? null);
       }
-      const data = snap.data() as { callId?: string; status?: CallSignalStatus };
-      if (data.callId && data.status) {
-        onUpdate({ callId: data.callId, status: data.status });
-      } else {
-        onUpdate(null);
+    } catch (err) {
+      if (!cancelled) {
+        onError?.(err);
+      }
+    }
+  };
+
+  void refresh();
+
+  const unsubWs = subscribeRealtimeEvents(
+    (evt) => {
+      if (evt.type === 'call_signal:changed') {
+        void refresh();
       }
     },
-    (err) => {
-      onError?.(err);
-      handleFirestoreError(err, OperationType.GET, 'call_signals/latest');
+    () => {
+      void refresh();
     },
   );
+
+  return () => {
+    cancelled = true;
+    unsubWs();
+  };
 }

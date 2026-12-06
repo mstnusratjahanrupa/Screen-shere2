@@ -34,6 +34,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -44,6 +49,8 @@ public class CallMonitorService extends Service {
     public static final String KEY_DISMISSED_CALL_ID = "dismissed_call_id";
     public static final String KEY_LAST_NOTIFIED_MSG_ID = "last_notified_msg_id";
     public static final String KEY_LAST_NOTIFIED_MSG_MS = "last_notified_msg_ms";
+    public static final String KEY_NOTIFIED_MSG_IDS = "notified_msg_ids";
+    public static final String KEY_MSG_BASELINE_READY = "msg_baseline_ready";
     public static final String EXTRA_CALL_ACTION = "callAction";
     public static final String EXTRA_CALL_ID = "callId";
     public static final String EXTRA_OPEN_INBOX = "openInbox";
@@ -51,11 +58,10 @@ public class CallMonitorService extends Service {
     public static final String ACTION_ACCEPT = "accept";
     public static final String ACTION_DECLINE = "decline";
 
-    private static final String PROJECT_ID = "gen-lang-client-0702169967";
-    private static final String DATABASE_ID = "ai-studio-remixcastdesk-45b49879-13af-473f-ae55-9ad89e50dc5a";
+    private static final String SERVER_BASE_URL = "https://ais-pre-k637phfnhndwhd3oo6wocg-50543716192.asia-southeast1.run.app";
     private static final String MONITOR_CHANNEL_ID = "chatmeet_call_monitor";
     private static final String INCOMING_CHANNEL_ID = "chatmeet_incoming_call_v3";
-    private static final String MESSAGE_CHANNEL_ID = "chatmeet_messages_v1";
+    private static final String MESSAGE_CHANNEL_ID = "chatmeet_messages_v2";
     private static final int MONITOR_NOTIFICATION_ID = 2001;
     private static final int CALL_NOTIFICATION_ID = 2002;
     private static final int MESSAGE_NOTIFICATION_ID = 2003;
@@ -150,45 +156,73 @@ public class CallMonitorService extends Service {
         }
     }
 
+    public static void markSeenMessageIds(Context context, List<String> messageIds) {
+        if (context == null) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        Set<String> merged = new LinkedHashSet<>(loadSeenMessageIds(prefs));
+        if (messageIds != null) {
+            for (String id : messageIds) {
+                if (id != null && !id.isEmpty()) {
+                    merged.add(id);
+                }
+            }
+        }
+        saveSeenMessageIds(prefs, merged, true);
+    }
+
+    private static Set<String> loadSeenMessageIds(SharedPreferences prefs) {
+        Set<String> set = new LinkedHashSet<>();
+        String raw = prefs.getString(KEY_NOTIFIED_MSG_IDS, "");
+        if (raw != null && !raw.isEmpty()) {
+            set.addAll(Arrays.asList(raw.split(",")));
+        }
+        String legacyId = prefs.getString(KEY_LAST_NOTIFIED_MSG_ID, "");
+        if (legacyId != null && !legacyId.isEmpty()) {
+            set.add(legacyId);
+        }
+        return set;
+    }
+
+    private static void saveSeenMessageIds(SharedPreferences prefs, Set<String> ids, boolean baselineReady) {
+        List<String> list = new ArrayList<>();
+        for (String id : ids) {
+            if (id != null && !id.isEmpty()) {
+                list.add(id);
+            }
+        }
+        int maxKeep = 25;
+        if (list.size() > maxKeep) {
+            list = list.subList(list.size() - maxKeep, list.size());
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append(list.get(i));
+        }
+        prefs.edit()
+            .putString(KEY_NOTIFIED_MSG_IDS, sb.toString())
+            .putBoolean(KEY_MSG_BASELINE_READY, baselineReady)
+            .apply();
+    }
+
     public static void updateDeviceCallStateInFirestore(String deviceId, String nextState) {
         if (deviceId == null || deviceId.isEmpty()) return;
         HttpURLConnection conn = null;
         try {
-            String endpoint = "https://firestore.googleapis.com/v1/projects/"
-                + PROJECT_ID + "/databases/" + DATABASE_ID + "/documents:commit";
+            String encodedId = URLEncoder.encode(deviceId, "UTF-8");
+            String endpoint = SERVER_BASE_URL + "/api/devices/" + encodedId + "/call-state";
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
+            conn.setRequestMethod("PATCH");
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(4500);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
 
-            String docPath = "projects/" + PROJECT_ID + "/databases/" + DATABASE_ID + "/documents/devices/" + deviceId;
-
-            JSONObject fields = new JSONObject();
-            fields.put("callState", new JSONObject().put("stringValue", nextState));
-            fields.put("activeRoomId", new JSONObject().put("stringValue", ""));
-            fields.put("callId", new JSONObject().put("stringValue", ""));
-
-            JSONObject docObj = new JSONObject();
-            docObj.put("name", docPath);
-            docObj.put("fields", fields);
-
-            JSONObject updateMask = new JSONObject();
-            updateMask.put("fieldPaths", new JSONArray().put("callState").put("activeRoomId").put("callId"));
-
-            JSONObject transform = new JSONObject();
-            transform.put("fieldPath", "updatedAt");
-            transform.put("setToServerValue", "REQUEST_TIME");
-
-            JSONObject write = new JSONObject();
-            write.put("update", docObj);
-            write.put("updateMask", updateMask);
-            write.put("updateTransforms", new JSONArray().put(transform));
-
             JSONObject payload = new JSONObject();
-            payload.put("writes", new JSONArray().put(write));
+            payload.put("callState", nextState);
+            payload.put("activeRoomId", "");
+            payload.put("callId", "");
 
             byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
@@ -249,7 +283,7 @@ public class CallMonitorService extends Service {
             executor.execute(() -> {
                 pollTickCount++;
                 pollDeviceCallState();
-                if (!appInForeground && (pollTickCount % 2 == 1)) {
+                if (!appInForeground) {
                     pollIncomingMessages();
                 }
                 scheduleNextPoll(POLL_INTERVAL_MS);
@@ -265,8 +299,7 @@ public class CallMonitorService extends Service {
         HttpURLConnection conn = null;
         try {
             String encodedId = URLEncoder.encode(deviceId, "UTF-8");
-            String endpoint = "https://firestore.googleapis.com/v1/projects/"
-                + PROJECT_ID + "/databases/" + DATABASE_ID + "/documents/devices/" + encodedId;
+            String endpoint = SERVER_BASE_URL + "/api/devices/" + encodedId;
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
@@ -284,13 +317,13 @@ public class CallMonitorService extends Service {
                 }
             }
 
-            JSONObject doc = new JSONObject(sb.toString());
-            JSONObject fields = doc.optJSONObject("fields");
-            if (fields == null) return;
+            JSONObject root = new JSONObject(sb.toString());
+            JSONObject device = root.optJSONObject("device");
+            if (device == null) return;
 
-            String callState = extractString(fields, "callState");
-            String callId = extractString(fields, "callId");
-            String callerName = extractString(fields, "name");
+            String callState = device.optString("callState", "idle");
+            String callId = device.optString("callId", "");
+            String callerName = device.optString("name", "Israt Jahan");
             if (callerName.isEmpty()) callerName = "Israt Jahan";
 
             String storedDismissed = prefs.getString(KEY_DISMISSED_CALL_ID, "");
@@ -324,30 +357,12 @@ public class CallMonitorService extends Service {
         HttpURLConnection conn = null;
         try {
             String encodedId = URLEncoder.encode(deviceId, "UTF-8");
-            String endpoint = "https://firestore.googleapis.com/v1/projects/"
-                + PROJECT_ID + "/databases/" + DATABASE_ID + "/documents/devices/" + encodedId + ":runQuery";
+            String endpoint = SERVER_BASE_URL + "/api/devices/" + encodedId + "/messages?limit=5";
             URL url = new URL(endpoint);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
+            conn.setRequestMethod("GET");
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(4500);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-
-            JSONObject fromObj = new JSONObject().put("collectionId", "messages");
-            JSONObject orderObj = new JSONObject()
-                .put("field", new JSONObject().put("fieldPath", "createdAt"))
-                .put("direction", "DESCENDING");
-            JSONObject structuredQuery = new JSONObject()
-                .put("from", new JSONArray().put(fromObj))
-                .put("orderBy", new JSONArray().put(orderObj))
-                .put("limit", 5);
-            JSONObject payload = new JSONObject().put("structuredQuery", structuredQuery);
-
-            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body);
-            }
 
             if (conn.getResponseCode() != 200) return;
 
@@ -359,36 +374,44 @@ public class CallMonitorService extends Service {
                 }
             }
 
-            JSONArray results = new JSONArray(sb.toString());
-            String lastNotifiedId = prefs.getString(KEY_LAST_NOTIFIED_MSG_ID, "");
-            String lastNotifiedTs = prefs.getString(KEY_LAST_NOTIFIED_MSG_MS, "");
+            JSONObject root = new JSONObject(sb.toString());
+            JSONArray results = root.optJSONArray("messages");
+            if (results == null) return;
+
+            Set<String> seenIds = loadSeenMessageIds(prefs);
+            boolean baselineReady = prefs.getBoolean(KEY_MSG_BASELINE_READY, false);
+            long nowMs = System.currentTimeMillis();
+
+            List<String> newIds = new ArrayList<>();
+            List<String> newPreviews = new ArrayList<>();
+            List<String> allValidIds = new ArrayList<>();
 
             for (int i = 0; i < results.length(); i++) {
-                JSONObject item = results.optJSONObject(i);
-                if (item == null) continue;
-                JSONObject docObj = item.optJSONObject("document");
-                if (docObj == null) continue;
-                JSONObject fields = docObj.optJSONObject("fields");
-                if (fields == null) continue;
+                JSONObject msg = results.optJSONObject(i);
+                if (msg == null) continue;
 
-                String sender = extractString(fields, "sender");
-                String status = extractString(fields, "status");
+                String sender = msg.optString("sender", "");
+                String status = msg.optString("status", "");
                 if (!"web".equals(sender) || !"sent".equals(status)) continue;
 
-                String messageId = extractString(fields, "messageId");
-                String createdAt = extractTimestampString(fields, "createdAt");
+                String messageId = msg.optString("messageId", "");
                 if (messageId.isEmpty()) continue;
+                allValidIds.add(messageId);
 
-                if (messageId.equals(lastNotifiedId)) {
-                    break;
-                }
-                if (!lastNotifiedTs.isEmpty() && !createdAt.isEmpty() && createdAt.compareTo(lastNotifiedTs) <= 0) {
-                    break;
+                if (seenIds.contains(messageId)) {
+                    continue;
                 }
 
-                String kind = extractString(fields, "kind");
-                String text = extractString(fields, "text");
-                String fileName = extractString(fields, "fileName");
+                long msgMs = msg.optLong("createdAtMs", 0L);
+                if (!baselineReady) {
+                    if (msgMs <= 0 || (nowMs - msgMs) > 120_000L) {
+                        continue;
+                    }
+                }
+
+                String kind = msg.optString("kind", "text");
+                String text = msg.optString("text", "");
+                String fileName = msg.optString("fileName", "");
                 String preview;
                 if (!text.isEmpty()) {
                     preview = text.length() > 140 ? text.substring(0, 140) + "..." : text;
@@ -402,15 +425,21 @@ public class CallMonitorService extends Service {
                     preview = "File" + (fileName.isEmpty() ? "" : ": " + fileName);
                 }
 
-                prefs.edit()
-                    .putString(KEY_LAST_NOTIFIED_MSG_ID, messageId)
-                    .putString(KEY_LAST_NOTIFIED_MSG_MS, createdAt)
-                    .apply();
+                newIds.add(messageId);
+                newPreviews.add(preview);
+            }
 
-                final String finalPreview = preview;
+            if (!allValidIds.isEmpty()) {
+                seenIds.addAll(allValidIds);
+                saveSeenMessageIds(prefs, seenIds, true);
+            } else if (!baselineReady) {
+                saveSeenMessageIds(prefs, seenIds, true);
+            }
+
+            if (!newPreviews.isEmpty() && !appInForeground) {
+                final List<String> finalPreviews = new ArrayList<>(newPreviews);
                 final String finalDeviceId = deviceId;
-                mainHandler.post(() -> showIncomingMessageNotification(finalDeviceId, finalPreview));
-                break;
+                mainHandler.post(() -> showIncomingMessageNotification(finalDeviceId, finalPreviews));
             }
         } catch (Throwable ignored) {
         } finally {
@@ -418,18 +447,8 @@ public class CallMonitorService extends Service {
         }
     }
 
-    private String extractString(JSONObject fields, String key) {
-        JSONObject obj = fields.optJSONObject(key);
-        return obj != null ? obj.optString("stringValue", "") : "";
-    }
-
-    private String extractTimestampString(JSONObject fields, String key) {
-        JSONObject obj = fields.optJSONObject(key);
-        return obj != null ? obj.optString("timestampValue", "") : "";
-    }
-
-    private void showIncomingMessageNotification(String deviceId, String preview) {
-        if (appInForeground) return;
+    private void showIncomingMessageNotification(String deviceId, List<String> previews) {
+        if (appInForeground || previews == null || previews.isEmpty()) return;
         int pendingFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
             ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             : PendingIntent.FLAG_UPDATE_CURRENT;
@@ -440,13 +459,36 @@ public class CallMonitorService extends Service {
         openIntent.putExtra(EXTRA_INBOX_DEVICE_ID, deviceId);
         PendingIntent openPending = PendingIntent.getActivity(this, 204, openIntent, pendingFlags);
 
+        Person senderPerson = new Person.Builder()
+            .setName("Israt Jahan")
+            .setImportant(true)
+            .build();
+
+        NotificationCompat.MessagingStyle messagingStyle =
+            new NotificationCompat.MessagingStyle(senderPerson)
+                .setConversationTitle("Chat meet • " + deviceId);
+
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < previews.size(); i++) {
+            messagingStyle.addMessage(previews.get(i), now + i, senderPerson);
+        }
+
+        String latestPreview = previews.get(previews.size() - 1);
+        Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+
         Notification notification = new NotificationCompat.Builder(this, MESSAGE_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle("New message • " + deviceId)
-            .setContentText(preview)
-            .setStyle(new NotificationCompat.BigTextStyle().bigText(preview))
+            .setContentTitle("Israt Jahan")
+            .setContentText(latestPreview)
+            .setStyle(messagingStyle)
+            .setColor(0xFF10B981)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setSound(soundUri)
+            .setVibrate(new long[]{0L, 180L, 90L, 180L})
+            .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
+            .setOnlyAlertOnce(false)
             .setAutoCancel(true)
             .setContentIntent(openPending)
             .build();
@@ -587,7 +629,17 @@ public class CallMonitorService extends Service {
                 NotificationManager.IMPORTANCE_HIGH
             );
             messageChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            Uri msgSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            if (msgSoundUri != null) {
+                messageChannel.setSound(msgSoundUri, new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            }
+            messageChannel.enableLights(true);
             messageChannel.enableVibration(true);
+            messageChannel.setVibrationPattern(new long[]{0L, 180L, 90L, 180L});
+            messageChannel.setShowBadge(true);
             nm.createNotificationChannel(messageChannel);
         }
     }

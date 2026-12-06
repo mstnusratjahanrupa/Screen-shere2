@@ -33,11 +33,31 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export const FIRESTORE_QUOTA_MESSAGE =
+  'Quota exceeded. Daily database limit reached; quota resets at midnight Pacific.';
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'resource-exhausted' ||
+    /resource-exhausted|quota(?:\s+limit)?\s+exceeded/i.test(msg)
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null,
 ): never {
+  if (isFirestoreQuotaError(error)) {
+    console.warn(`Firestore quota reached during ${operationType} on ${path || 'unknown'}`);
+    throw new Error(FIRESTORE_QUOTA_MESSAGE);
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -59,6 +79,31 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export async function runFirestoreWrite<T>(
+  writePromise: Promise<T>,
+  operationType: OperationType,
+  path: string | null,
+  timeoutMs = 10_000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      writePromise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(FIRESTORE_QUOTA_MESSAGE));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    return handleFirestoreError(err, operationType, path);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -68,5 +113,3 @@ export async function testConnection(): Promise<void> {
     }
   }
 }
-
-void testConnection();

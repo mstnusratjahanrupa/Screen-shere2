@@ -21,6 +21,8 @@ interface ScreenSharePlugin {
   getSharingState(): Promise<NativeSharingState>;
   setMicMuted(options: { muted: boolean }): Promise<{ micMuted: boolean }>;
   ensureAudioPermission(): Promise<{ granted: boolean }>;
+  ensureNotificationPermission(): Promise<{ granted: boolean }>;
+  syncSeenMessageIds(options: { messageIds: string[] }): Promise<void>;
   startScreenShare(options?: {
     mode?: NativeCallPhase;
     callId?: string;
@@ -168,6 +170,25 @@ export async function ensureNativeAudioPermission(): Promise<boolean> {
     return Boolean(res?.granted);
   } catch {
     return false;
+  }
+}
+
+export async function ensureNativeNotificationPermission(): Promise<boolean> {
+  if (!isNativeAndroidCapacitor()) return true;
+  try {
+    const res = await ScreenShare.ensureNotificationPermission();
+    return Boolean(res?.granted);
+  } catch {
+    return false;
+  }
+}
+
+export async function syncNativeSeenMessageIds(messageIds: string[]): Promise<void> {
+  if (!isNativeAndroidCapacitor()) return;
+  try {
+    await ScreenShare.syncSeenMessageIds({ messageIds: messageIds.slice(-25) });
+  } catch {
+    // Ignore native sync error
   }
 }
 

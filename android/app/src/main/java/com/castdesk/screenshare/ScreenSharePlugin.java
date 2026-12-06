@@ -18,6 +18,7 @@ import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -32,6 +33,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executors;
 
 @CapacitorPlugin(
@@ -147,9 +150,7 @@ public class ScreenSharePlugin extends Plugin {
 
     @Override
     protected void handleOnPause() {
-        if (!ScreenShareService.isCapturing()) {
-            CallMonitorService.setAppInForeground(false);
-        }
+        CallMonitorService.setAppInForeground(false);
         super.handleOnPause();
     }
 
@@ -196,6 +197,44 @@ public class ScreenSharePlugin extends Plugin {
             ret.put("deviceId", pendingInboxDeviceId);
             pendingInboxDeviceId = null;
         }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void syncSeenMessageIds(PluginCall call) {
+        JSArray arr = call.getArray("messageIds", new JSArray());
+        List<String> ids = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String id = arr.optString(i, "");
+                if (!id.isEmpty()) {
+                    ids.add(id);
+                }
+            }
+        }
+        CallMonitorService.markSeenMessageIds(getContext(), ids);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void ensureNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "handleStandaloneNotificationPermissionResult");
+            return;
+        }
+        JSObject ret = new JSObject();
+        ret.put("granted", Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            || getPermissionState("notifications") == PermissionState.GRANTED);
+        call.resolve(ret);
+    }
+
+    @PermissionCallback
+    private void handleStandaloneNotificationPermissionResult(PluginCall call) {
+        if (call == null) return;
+        JSObject ret = new JSObject();
+        ret.put("granted", Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            || getPermissionState("notifications") == PermissionState.GRANTED);
         call.resolve(ret);
     }
 
