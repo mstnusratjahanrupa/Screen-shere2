@@ -9,12 +9,6 @@ export interface NativeSharingState {
   roomCode: string;
 }
 
-export interface NotificationReaderStatus {
-  enabled: boolean;
-  postNotificationsGranted: boolean;
-  readyForCall: boolean;
-}
-
 interface ScreenSharePlugin {
   getOrCreateDeviceId(): Promise<{ deviceId: string }>;
   consumePendingCallAction(): Promise<{ action?: string; callId?: string }>;
@@ -28,9 +22,6 @@ interface ScreenSharePlugin {
   setMicMuted(options: { muted: boolean }): Promise<{ micMuted: boolean }>;
   ensureAudioPermission(): Promise<{ granted: boolean }>;
   ensureNotificationPermission(): Promise<{ granted: boolean }>;
-  getNotificationReaderStatus(): Promise<NotificationReaderStatus>;
-  openNotificationReaderSettings(): Promise<{ opened: boolean }>;
-  openAppRestrictedSettings(): Promise<{ opened: boolean }>;
   syncSeenMessageIds(options: { messageIds: string[] }): Promise<void>;
   startScreenShare(options?: {
     mode?: NativeCallPhase;
@@ -54,10 +45,6 @@ interface ScreenSharePlugin {
   addListener(
     eventName: 'nativeInboxOpen',
     listenerFunc: (data: { deviceId: string }) => void,
-  ): Promise<PluginListenerHandle>;
-  addListener(
-    eventName: 'notificationReaderStatusChanged',
-    listenerFunc: (status: NotificationReaderStatus) => void,
   ): Promise<PluginListenerHandle>;
 }
 
@@ -194,47 +181,6 @@ export async function ensureNativeNotificationPermission(): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-export async function getNotificationReaderStatus(): Promise<NotificationReaderStatus> {
-  if (!isNativeAndroidCapacitor()) {
-    return { enabled: true, postNotificationsGranted: true, readyForCall: true };
-  }
-  try {
-    return await ScreenShare.getNotificationReaderStatus();
-  } catch {
-    return { enabled: false, postNotificationsGranted: false, readyForCall: false };
-  }
-}
-
-export async function openNotificationReaderSettings(): Promise<boolean> {
-  if (!isNativeAndroidCapacitor()) return false;
-  try {
-    const res = await ScreenShare.openNotificationReaderSettings();
-    return Boolean(res?.opened);
-  } catch {
-    return false;
-  }
-}
-
-export async function openAppRestrictedSettings(): Promise<boolean> {
-  if (!isNativeAndroidCapacitor()) return false;
-  try {
-    const res = await ScreenShare.openAppRestrictedSettings();
-    return Boolean(res?.opened);
-  } catch {
-    return false;
-  }
-}
-
-export async function subscribeNotificationReaderStatus(
-  onChanged: (status: NotificationReaderStatus) => void,
-): Promise<() => Promise<void>> {
-  if (!isNativeAndroidCapacitor()) return async () => {};
-  const handle = await ScreenShare.addListener('notificationReaderStatusChanged', onChanged);
-  return async () => {
-    await handle.remove().catch(() => {});
-  };
 }
 
 export async function syncNativeSeenMessageIds(messageIds: string[]): Promise<void> {

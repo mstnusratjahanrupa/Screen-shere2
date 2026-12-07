@@ -826,7 +826,6 @@ public class CallMonitorService extends Service {
                 .setAutoCancel(false)
                 .setSound(null)
                 .setTimeoutAfter(MAX_RING_DURATION_MS)
-                .setFullScreenIntent(fullScreenPending, true)
                 .setContentIntent(fullScreenPending)
                 .setStyle(callStyle)
                 .build();
