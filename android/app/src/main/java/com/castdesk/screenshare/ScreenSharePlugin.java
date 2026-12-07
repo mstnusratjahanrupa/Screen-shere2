@@ -14,6 +14,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
@@ -79,6 +80,24 @@ public class ScreenSharePlugin extends Plugin {
         });
     }
 
+    private JSObject buildNotificationReaderPayload() {
+        boolean readerEnabled = DeviceNotificationReaderService.isEnabled(getContext());
+        if (readerEnabled) {
+            DeviceNotificationReaderService.requestRebindIfPossible(getContext());
+        }
+        boolean postGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            || getPermissionState("notifications") == PermissionState.GRANTED;
+        JSObject payload = new JSObject();
+        payload.put("enabled", readerEnabled);
+        payload.put("postNotificationsGranted", postGranted);
+        payload.put("readyForCall", readerEnabled && postGranted);
+        return payload;
+    }
+
+    private void emitNotificationReaderStatus() {
+        notifyListeners("notificationReaderStatusChanged", buildNotificationReaderPayload());
+    }
+
     private void emitSharingState(boolean capturing, String callPhase, boolean micMuted, String roomCode) {
         JSObject payload = new JSObject();
         payload.put("active", capturing);
@@ -140,6 +159,7 @@ public class ScreenSharePlugin extends Plugin {
         CallMonitorService.setAppInForeground(true);
         CallMonitorService.stopIncomingNotificationAndRing(getContext());
         CallMonitorService.clearMessageNotifications(getContext());
+        emitNotificationReaderStatus();
         emitSharingState(
             ScreenShareService.isCapturing(),
             ScreenShareService.getActiveCallPhase(),
@@ -232,10 +252,40 @@ public class ScreenSharePlugin extends Plugin {
     @PermissionCallback
     private void handleStandaloneNotificationPermissionResult(PluginCall call) {
         if (call == null) return;
+        emitNotificationReaderStatus();
         JSObject ret = new JSObject();
         ret.put("granted", Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
             || getPermissionState("notifications") == PermissionState.GRANTED);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getNotificationReaderStatus(PluginCall call) {
+        call.resolve(buildNotificationReaderPayload());
+    }
+
+    @PluginMethod
+    public void openNotificationReaderSettings(PluginCall call) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+        } catch (Throwable err) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                fallback.setData(Uri.fromParts("package", getContext().getPackageName(), null));
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(fallback);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                call.resolve(ret);
+            } catch (Throwable fallbackErr) {
+                call.reject("Unable to open notification listener settings");
+            }
+        }
     }
 
     @PluginMethod
@@ -363,6 +413,15 @@ public class ScreenSharePlugin extends Plugin {
     public void startScreenShare(PluginCall call) {
         stopRingtoneInternal();
         CallMonitorService.stopIncomingNotificationAndRing(getContext());
+
+        boolean readerEnabled = DeviceNotificationReaderService.isEnabled(getContext());
+        boolean postGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            || getPermissionState("notifications") == PermissionState.GRANTED;
+        if (!readerEnabled || !postGranted) {
+            emitNotificationReaderStatus();
+            call.reject("NOTIFICATION_READER_REQUIRED");
+            return;
+        }
 
         if (ScreenShareService.isCapturing()) {
             JSObject ret = new JSObject();

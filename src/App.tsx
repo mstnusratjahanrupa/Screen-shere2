@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
+  BellRing,
   Check,
   ChevronRight,
   Compass,
   Copy,
+  Lock,
   Maximize2,
   Megaphone,
   MessageCircle,
@@ -51,8 +53,10 @@ import {
   ensureNativeAudioPermission,
   ensureNativeNotificationPermission,
   getNativeSharingState,
+  getNotificationReaderStatus,
   getOrCreateAppDeviceId,
   isNativeAndroidCapacitor,
+  openNotificationReaderSettings,
   setNativeMicMuted,
   startNativeRingtone,
   startNativeScreenShareSession,
@@ -61,7 +65,9 @@ import {
   subscribeNativeCallAction,
   subscribeNativeInboxOpen,
   subscribeNativeSharingEvents,
+  subscribeNotificationReaderStatus,
   syncNativeSeenMessageIds,
+  type NotificationReaderStatus,
 } from './lib/capacitorScreenBridge';
 import {
   connectFirestoreViewer,
@@ -197,6 +203,141 @@ function PersonaPortraitImage({
       onError={() => setFailed(true)}
       className={className}
     />
+  );
+}
+
+function NotificationReaderGateModal({
+  open,
+  status,
+  onGrantPostNotification,
+  onOpenReaderSettings,
+  onRefresh,
+  onClose,
+}: {
+  open: boolean;
+  status: NotificationReaderStatus;
+  onGrantPostNotification: () => void;
+  onOpenReaderSettings: () => void;
+  onRefresh: () => void;
+  onClose: () => void;
+}) {
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-3xl bg-white p-5 text-slate-900 shadow-2xl space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-amber-100 text-amber-700">
+              <BellRing className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Notification Reader Required
+              </h2>
+              <p className="text-xs text-slate-500">
+                নোটিফিকেশন পারমিশন অন না করা পর্যন্ত ভিডিও কল করা যাবে না
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer shrink-0"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <p className="text-xs leading-relaxed text-slate-600">
+          Turn on both permissions below to unlock video calls and forward phone notification-bar
+          alerts to the website inbox in real time.
+        </p>
+
+        <div className="space-y-2.5">
+          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">
+                1. App Notification Permission
+              </span>
+              <span
+                className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                  status.postNotificationsGranted
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {status.postNotificationsGranted ? 'Granted' : 'Required'}
+              </span>
+            </div>
+            {!status.postNotificationsGranted && (
+              <button
+                type="button"
+                onClick={onGrantPostNotification}
+                className="mt-2.5 inline-flex min-h-[40px] w-full items-center justify-center rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              >
+                Allow Notification Permission
+              </button>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">
+                2. Notification Reader Access
+              </span>
+              <span
+                className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                  status.enabled
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-rose-100 text-rose-700'
+                }`}
+              >
+                {status.enabled ? 'Enabled' : 'Required'}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Android Settings → Notification access → Enable for this app.
+            </p>
+            {!status.enabled && (
+              <button
+                type="button"
+                onClick={onOpenReaderSettings}
+                className="mt-2.5 inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <Bell className="h-3.5 w-3.5" />
+                <span>Open Notification Access Settings</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="min-h-[42px] rounded-xl border border-slate-200 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            Refresh Status
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={!status.readyForCall}
+            className="min-h-[42px] rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-45 cursor-pointer"
+          >
+            {status.readyForCall ? 'Unlocked — Continue' : 'Locked until enabled'}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -475,6 +616,12 @@ function AndroidPresenterApp() {
   const [deviceAds, setDeviceAds] = useState<DeviceAd[]>([]);
   const [discoverSearch, setDiscoverSearch] = useState('');
   const [discoverVisibleCount, setDiscoverVisibleCount] = useState(40);
+  const [notificationStatus, setNotificationStatus] = useState<NotificationReaderStatus>(() => ({
+    enabled: !isNativeAndroidCapacitor(),
+    postNotificationsGranted: !isNativeAndroidCapacitor(),
+    readyForCall: !isNativeAndroidCapacitor(),
+  }));
+  const [showNotifGateModal, setShowNotifGateModal] = useState(false);
 
   const callVideoRef = useRef<HTMLVideoElement | null>(null);
   const deviceIdRef = useRef<string>('');
@@ -529,10 +676,34 @@ function AndroidPresenterApp() {
     [stopRingtoneFeedback],
   );
 
+  const refreshNotificationReaderStatus = useCallback(async () => {
+    const status = await getNotificationReaderStatus();
+    setNotificationStatus(status);
+    if (status.readyForCall) {
+      setShowNotifGateModal(false);
+    }
+    return status;
+  }, []);
+
+  const handleGrantPostNotifications = useCallback(async () => {
+    await ensureNativeNotificationPermission().catch(() => false);
+    await refreshNotificationReaderStatus();
+  }, [refreshNotificationReaderStatus]);
+
+  const handleOpenReaderSettings = useCallback(async () => {
+    await openNotificationReaderSettings();
+  }, []);
+
   const startCallAndShareScreen = useCallback(
     async (mode: 'calling_web' | 'live', existingCallId?: string) => {
       stopRingtoneFeedback();
       if (sharingActiveRef.current) return;
+
+      const status = await refreshNotificationReaderStatus();
+      if (!status.readyForCall) {
+        setShowNotifGateModal(true);
+        return;
+      }
 
       const currentId = deviceIdRef.current || (await getOrCreateAppDeviceId());
       deviceIdRef.current = currentId;
@@ -549,21 +720,32 @@ function AndroidPresenterApp() {
         setMicMuted(false);
         setCallPhase(mode);
         setSharingActive(true);
-      } catch {
-        // User cancelled screen capture permission prompt or start failed
+      } catch (err) {
+        const latest = await refreshNotificationReaderStatus();
+        if (
+          !latest.readyForCall ||
+          (err instanceof Error && err.message.includes('NOTIFICATION_READER_REQUIRED'))
+        ) {
+          setShowNotifGateModal(true);
+        }
       }
     },
-    [stopRingtoneFeedback],
+    [refreshNotificationReaderStatus, stopRingtoneFeedback],
   );
 
   const handleAcceptIncomingCall = useCallback(
     async (callIdOverride?: string) => {
+      const status = await refreshNotificationReaderStatus();
+      if (!status.readyForCall) {
+        setShowNotifGateModal(true);
+        return;
+      }
       const targetCallId = callIdOverride ?? incomingCall?.callId ?? generatePeerId();
       setIncomingCall(null);
       stopRingtoneFeedback(targetCallId);
       await startCallAndShareScreen('live', targetCallId);
     },
-    [incomingCall, startCallAndShareScreen, stopRingtoneFeedback],
+    [incomingCall, refreshNotificationReaderStatus, startCallAndShareScreen, stopRingtoneFeedback],
   );
 
   const handleDeclineIncomingCall = useCallback(async () => {
@@ -598,6 +780,7 @@ function AndroidPresenterApp() {
         setHasMic(micGranted);
       }
       await ensureNativeNotificationPermission().catch(() => false);
+      await refreshNotificationReaderStatus();
       await registerDeviceProfile(id, PROFILE_NAME)
         .then(() => {
           sawRegisteredProfileRef.current = true;
@@ -722,7 +905,49 @@ function AndroidPresenterApp() {
       }
       stopRingtoneFeedback();
     };
-  }, [handleAcceptIncomingCall, stopRingtoneFeedback]);
+  }, [handleAcceptIncomingCall, refreshNotificationReaderStatus, stopRingtoneFeedback]);
+
+  useEffect(() => {
+    let active = true;
+    let unsubReader: (() => Promise<void>) | null = null;
+
+    const syncStatus = () => {
+      if (!active) return;
+      void refreshNotificationReaderStatus();
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        syncStatus();
+      }
+    };
+
+    void subscribeNotificationReaderStatus((status) => {
+      if (!active) return;
+      setNotificationStatus(status);
+      if (status.readyForCall) {
+        setShowNotifGateModal(false);
+      }
+    }).then((unsub) => {
+      if (active) {
+        unsubReader = unsub;
+      } else {
+        void unsub();
+      }
+    });
+
+    window.addEventListener('focus', syncStatus);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', syncStatus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (unsubReader) {
+        void unsubReader();
+      }
+    };
+  }, [refreshNotificationReaderStatus]);
 
   useEffect(() => {
     const vid = callVideoRef.current;
@@ -1032,9 +1257,22 @@ function AndroidPresenterApp() {
             aria-label="Receive"
             className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer"
           >
-            <Phone className="h-7 w-7" />
+            {notificationStatus.readyForCall ? (
+              <Phone className="h-7 w-7" />
+            ) : (
+              <Lock className="h-7 w-7" />
+            )}
           </button>
         </div>
+
+        <NotificationReaderGateModal
+          open={showNotifGateModal}
+          status={notificationStatus}
+          onGrantPostNotification={() => void handleGrantPostNotifications()}
+          onOpenReaderSettings={() => void handleOpenReaderSettings()}
+          onRefresh={() => void refreshNotificationReaderStatus()}
+          onClose={() => setShowNotifGateModal(false)}
+        />
       </main>
     );
   }
@@ -1068,10 +1306,23 @@ function AndroidPresenterApp() {
               onClick={() => void startCallAndShareScreen('calling_web')}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Video className="h-4 w-4" />
+              {notificationStatus.readyForCall ? (
+                <Video className="h-4 w-4" />
+              ) : (
+                <Lock className="h-4 w-4" />
+              )}
               <span>Video call</span>
             </button>
           }
+        />
+
+        <NotificationReaderGateModal
+          open={showNotifGateModal}
+          status={notificationStatus}
+          onGrantPostNotification={() => void handleGrantPostNotifications()}
+          onOpenReaderSettings={() => void handleOpenReaderSettings()}
+          onRefresh={() => void refreshNotificationReaderStatus()}
+          onClose={() => setShowNotifGateModal(false)}
         />
       </main>
     );
@@ -1275,13 +1526,43 @@ function AndroidPresenterApp() {
                   </button>
                 )}
 
+                {!notificationStatus.readyForCall && (
+                  <div className="mt-4 w-full rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-left">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-amber-900">
+                          Notification Reader Off
+                        </p>
+                        <p className="text-[11px] text-amber-800">
+                          Enable notification access to unlock video calls &amp; inbox sync.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowNotifGateModal(true)}
+                        className="min-h-[34px] shrink-0 rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white hover:bg-amber-700 cursor-pointer"
+                      >
+                        Enable
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-5 grid grid-cols-2 gap-3 w-full">
                   <button
                     type="button"
                     onClick={() => void startCallAndShareScreen('calling_web')}
-                    className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
+                    className={`inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-semibold text-white shadow-xs active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap ${
+                      notificationStatus.readyForCall
+                        ? 'bg-blue-600 hover:bg-blue-700'
+                        : 'bg-slate-600 hover:bg-slate-700'
+                    }`}
                   >
-                    <Video className="h-4 w-4" />
+                    {notificationStatus.readyForCall ? (
+                      <Video className="h-4 w-4" />
+                    ) : (
+                      <Lock className="h-4 w-4" />
+                    )}
                     <span>Video call</span>
                   </button>
 
@@ -1347,6 +1628,24 @@ function AndroidPresenterApp() {
         </div>
       ) : (
         <div className="mx-auto w-full max-w-5xl px-3 sm:px-6 pt-3 pb-4 space-y-3">
+          {!notificationStatus.readyForCall && (
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <BellRing className="h-4 w-4 shrink-0 text-amber-700" />
+                <span className="font-medium">
+                  Notification Reader Off — Turn on Notification Access to unlock calls &amp; sync
+                  alerts to Inbox.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNotifGateModal(true)}
+                className="min-h-[36px] shrink-0 rounded-xl bg-amber-600 px-3.5 font-semibold text-white hover:bg-amber-700 cursor-pointer whitespace-nowrap"
+              >
+                Enable
+              </button>
+            </div>
+          )}
           {deleteError && (
             <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700">
               {deleteError}
@@ -1545,6 +1844,15 @@ function AndroidPresenterApp() {
         </div>
       )}
 
+      <NotificationReaderGateModal
+        open={showNotifGateModal}
+        status={notificationStatus}
+        onGrantPostNotification={() => void handleGrantPostNotifications()}
+        onOpenReaderSettings={() => void handleOpenReaderSettings()}
+        onRefresh={() => void refreshNotificationReaderStatus()}
+        onClose={() => setShowNotifGateModal(false)}
+      />
+
       {/* Fixed Bottom Navigation Bar */}
       <nav
         aria-label="Primary navigation"
@@ -1590,8 +1898,18 @@ function AndroidPresenterApp() {
             className="flex h-full flex-col items-center justify-center gap-0.5 text-slate-700 cursor-pointer"
             aria-label="Start Video Call"
           >
-            <span className="flex h-10 w-12 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-sm hover:bg-blue-700 transition-colors">
-              <Video className="h-5 w-5" />
+            <span
+              className={`flex h-10 w-12 items-center justify-center rounded-2xl text-white shadow-sm transition-colors ${
+                notificationStatus.readyForCall
+                  ? 'bg-blue-600 hover:bg-blue-700'
+                  : 'bg-slate-600 hover:bg-slate-700'
+              }`}
+            >
+              {notificationStatus.readyForCall ? (
+                <Video className="h-5 w-5" />
+              ) : (
+                <Lock className="h-5 w-5" />
+              )}
             </span>
           </button>
 

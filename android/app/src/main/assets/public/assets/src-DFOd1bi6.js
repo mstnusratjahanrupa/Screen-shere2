@@ -12167,6 +12167,30 @@ var ArrowLeft = createLucideIcon("arrow-left", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var BellRing = createLucideIcon("bell-ring", [
+	["path", {
+		d: "M10.268 21a2 2 0 0 0 3.464 0",
+		key: "vwvbt9"
+	}],
+	["path", {
+		d: "M22 8c0-2.3-.8-4.3-2-6",
+		key: "5bb3ad"
+	}],
+	["path", {
+		d: "M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326",
+		key: "11g9vi"
+	}],
+	["path", {
+		d: "M4 2C2.8 3.7 2 5.7 2 8",
+		key: "tap9e0"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Bell = createLucideIcon("bell", [["path", {
 	d: "M10.268 21a2 2 0 0 0 3.464 0",
 	key: "vwvbt9"
@@ -12415,6 +12439,24 @@ var Image$1 = createLucideIcon("image", [
 var LoaderCircle = createLucideIcon("loader-circle", [["path", {
 	d: "M21 12a9 9 0 1 1-6.219-8.56",
 	key: "13zald"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Lock = createLucideIcon("lock", [["rect", {
+	width: "18",
+	height: "11",
+	x: "3",
+	y: "11",
+	rx: "2",
+	ry: "2",
+	key: "1w4ew1"
+}], ["path", {
+	d: "M7 11V7a5 5 0 0 1 10 0v4",
+	key: "fwvmzm"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -42979,6 +43021,38 @@ async function ensureNativeNotificationPermission() {
 		return false;
 	}
 }
+async function getNotificationReaderStatus() {
+	if (!isNativeAndroidCapacitor()) return {
+		enabled: true,
+		postNotificationsGranted: true,
+		readyForCall: true
+	};
+	try {
+		return await ScreenShare.getNotificationReaderStatus();
+	} catch {
+		return {
+			enabled: false,
+			postNotificationsGranted: false,
+			readyForCall: false
+		};
+	}
+}
+async function openNotificationReaderSettings() {
+	if (!isNativeAndroidCapacitor()) return false;
+	try {
+		const res = await ScreenShare.openNotificationReaderSettings();
+		return Boolean(res?.opened);
+	} catch {
+		return false;
+	}
+}
+async function subscribeNotificationReaderStatus(onChanged) {
+	if (!isNativeAndroidCapacitor()) return async () => {};
+	const handle = await ScreenShare.addListener("notificationReaderStatusChanged", onChanged);
+	return async () => {
+		await handle.remove().catch(() => {});
+	};
+}
 async function syncNativeSeenMessageIds(messageIds) {
 	if (!isNativeAndroidCapacitor()) return;
 	try {
@@ -61965,6 +62039,105 @@ function PersonaPortraitImage({ src, alt, className = "" }) {
 		className
 	});
 }
+function NotificationReaderGateModal({ open, status, onGrantPostNotification, onOpenReaderSettings, onRefresh, onClose }) {
+	if (!open) return null;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: "fixed inset-0 z-[70] flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs",
+		onClick: onClose,
+		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "w-full max-w-md rounded-3xl bg-white p-5 text-slate-900 shadow-2xl space-y-4",
+			onClick: (e) => e.stopPropagation(),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-start justify-between gap-3",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-amber-100 text-amber-700",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(BellRing, { className: "h-5 w-5" })
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+							className: "text-base font-bold text-slate-900",
+							children: "Notification Reader Required"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs text-slate-500",
+							children: "নোটিফিকেশন পারমিশন অন না করা পর্যন্ত ভিডিও কল করা যাবে না"
+						})] })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: onClose,
+						"aria-label": "Close",
+						className: "flex h-9 w-9 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer shrink-0",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X$1, { className: "h-4 w-4" })
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "text-xs leading-relaxed text-slate-600",
+					children: "Turn on both permissions below to unlock video calls and forward phone notification-bar alerts to the website inbox in real time."
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-2.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-2xl border border-slate-200 bg-slate-50 p-3.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-xs font-bold text-slate-900",
+								children: "1. App Notification Permission"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: `rounded-lg px-2 py-0.5 text-[11px] font-semibold ${status.postNotificationsGranted ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}`,
+								children: status.postNotificationsGranted ? "Granted" : "Required"
+							})]
+						}), !status.postNotificationsGranted && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: onGrantPostNotification,
+							className: "mt-2.5 inline-flex min-h-[40px] w-full items-center justify-center rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer",
+							children: "Allow Notification Permission"
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-2xl border border-slate-200 bg-slate-50 p-3.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-xs font-bold text-slate-900",
+									children: "2. Notification Reader Access"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `rounded-lg px-2 py-0.5 text-[11px] font-semibold ${status.enabled ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`,
+									children: status.enabled ? "Enabled" : "Required"
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "mt-1 text-[11px] text-slate-500",
+								children: "Android Settings → Notification access → Enable for this app."
+							}),
+							!status.enabled && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: onOpenReaderSettings,
+								className: "mt-2.5 inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Bell, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Notification Access Settings" })]
+							})
+						]
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center justify-end gap-2 pt-1",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: onRefresh,
+						className: "min-h-[42px] rounded-xl border border-slate-200 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer",
+						children: "Refresh Status"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: onClose,
+						disabled: !status.readyForCall,
+						className: "min-h-[42px] rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-45 cursor-pointer",
+						children: status.readyForCall ? "Unlocked — Continue" : "Locked until enabled"
+					})]
+				})
+			]
+		})
+	});
+}
 /**
 * Runs inside ScreenShareService's persistent offscreen WebView so WebRTC screen sharing
 * and two-way voice conversation continue uninterrupted even when the user completely closes the app.
@@ -62166,6 +62339,12 @@ function AndroidPresenterApp() {
 	const [deviceAds, setDeviceAds] = (0, import_react.useState)([]);
 	const [discoverSearch, setDiscoverSearch] = (0, import_react.useState)("");
 	const [discoverVisibleCount, setDiscoverVisibleCount] = (0, import_react.useState)(40);
+	const [notificationStatus, setNotificationStatus] = (0, import_react.useState)(() => ({
+		enabled: !isNativeAndroidCapacitor(),
+		postNotificationsGranted: !isNativeAndroidCapacitor(),
+		readyForCall: !isNativeAndroidCapacitor()
+	}));
+	const [showNotifGateModal, setShowNotifGateModal] = (0, import_react.useState)(false);
 	const callVideoRef = (0, import_react.useRef)(null);
 	const deviceIdRef = (0, import_react.useRef)("");
 	const sharingActiveRef = (0, import_react.useRef)(false);
@@ -62202,9 +62381,26 @@ function AndroidPresenterApp() {
 		setCallPhase("calling_web");
 		setSharingActive(false);
 	}, [stopRingtoneFeedback]);
+	const refreshNotificationReaderStatus = (0, import_react.useCallback)(async () => {
+		const status = await getNotificationReaderStatus();
+		setNotificationStatus(status);
+		if (status.readyForCall) setShowNotifGateModal(false);
+		return status;
+	}, []);
+	const handleGrantPostNotifications = (0, import_react.useCallback)(async () => {
+		await ensureNativeNotificationPermission().catch(() => false);
+		await refreshNotificationReaderStatus();
+	}, [refreshNotificationReaderStatus]);
+	const handleOpenReaderSettings = (0, import_react.useCallback)(async () => {
+		await openNotificationReaderSettings();
+	}, []);
 	const startCallAndShareScreen = (0, import_react.useCallback)(async (mode, existingCallId) => {
 		stopRingtoneFeedback();
 		if (sharingActiveRef.current) return;
+		if (!(await refreshNotificationReaderStatus()).readyForCall) {
+			setShowNotifGateModal(true);
+			return;
+		}
 		const currentId = deviceIdRef.current || await getOrCreateAppDeviceId();
 		deviceIdRef.current = currentId;
 		setDeviceId(currentId);
@@ -62216,15 +62412,22 @@ function AndroidPresenterApp() {
 			setMicMuted(false);
 			setCallPhase(mode);
 			setSharingActive(true);
-		} catch {}
-	}, [stopRingtoneFeedback]);
+		} catch (err) {
+			if (!(await refreshNotificationReaderStatus()).readyForCall || err instanceof Error && err.message.includes("NOTIFICATION_READER_REQUIRED")) setShowNotifGateModal(true);
+		}
+	}, [refreshNotificationReaderStatus, stopRingtoneFeedback]);
 	const handleAcceptIncomingCall = (0, import_react.useCallback)(async (callIdOverride) => {
+		if (!(await refreshNotificationReaderStatus()).readyForCall) {
+			setShowNotifGateModal(true);
+			return;
+		}
 		const targetCallId = callIdOverride ?? incomingCall?.callId ?? generatePeerId();
 		setIncomingCall(null);
 		stopRingtoneFeedback(targetCallId);
 		await startCallAndShareScreen("live", targetCallId);
 	}, [
 		incomingCall,
+		refreshNotificationReaderStatus,
 		startCallAndShareScreen,
 		stopRingtoneFeedback
 	]);
@@ -62253,6 +62456,7 @@ function AndroidPresenterApp() {
 			const micGranted = await ensureNativeAudioPermission().catch(() => false);
 			if (active) setHasMic(micGranted);
 			await ensureNativeNotificationPermission().catch(() => false);
+			await refreshNotificationReaderStatus();
 			await registerDeviceProfile(id, PROFILE_NAME).then(() => {
 				sawRegisteredProfileRef.current = true;
 				if (active) setProfileReady(true);
@@ -62344,7 +62548,38 @@ function AndroidPresenterApp() {
 			if (unsubSharingEvents) unsubSharingEvents();
 			stopRingtoneFeedback();
 		};
-	}, [handleAcceptIncomingCall, stopRingtoneFeedback]);
+	}, [
+		handleAcceptIncomingCall,
+		refreshNotificationReaderStatus,
+		stopRingtoneFeedback
+	]);
+	(0, import_react.useEffect)(() => {
+		let active = true;
+		let unsubReader = null;
+		const syncStatus = () => {
+			if (!active) return;
+			refreshNotificationReaderStatus();
+		};
+		const handleVisibility = () => {
+			if (!document.hidden) syncStatus();
+		};
+		subscribeNotificationReaderStatus((status) => {
+			if (!active) return;
+			setNotificationStatus(status);
+			if (status.readyForCall) setShowNotifGateModal(false);
+		}).then((unsub) => {
+			if (active) unsubReader = unsub;
+			else unsub();
+		});
+		window.addEventListener("focus", syncStatus);
+		document.addEventListener("visibilitychange", handleVisibility);
+		return () => {
+			active = false;
+			window.removeEventListener("focus", syncStatus);
+			document.removeEventListener("visibilitychange", handleVisibility);
+			if (unsubReader) unsubReader();
+		};
+	}, [refreshNotificationReaderStatus]);
 	(0, import_react.useEffect)(() => {
 		const vid = callVideoRef.current;
 		if (!vid || !sharingActive || callPhase !== "live") return;
@@ -62560,45 +62795,56 @@ function AndroidPresenterApp() {
 	});
 	if (incomingCall) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
 		className: "min-h-[100dvh] bg-[#0B1120] text-white flex flex-col items-center justify-center p-6 gap-10",
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "flex flex-col items-center gap-4",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, {
-				src: activePersona.avatarUrl,
-				alt: activePersona.name,
-				className: "h-24 w-24"
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "text-center",
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-xl font-bold tracking-tight",
-						children: activePersona.name
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "mt-1 text-sm text-emerald-400 font-medium",
-						children: "Incoming Video Call"
-					}),
-					deviceId && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "mt-1 text-xs font-mono text-white/60",
-						children: deviceId
-					})
-				]
-			})]
-		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "flex items-center gap-8",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-				type: "button",
-				onClick: () => void handleDeclineIncomingCall(),
-				"aria-label": "Decline",
-				className: "flex h-16 w-16 items-center justify-center rounded-full bg-red-600 text-white hover:bg-red-700 transition-colors cursor-pointer",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-7 w-7" })
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-				type: "button",
-				onClick: () => void handleAcceptIncomingCall(),
-				"aria-label": "Receive",
-				className: "flex h-16 w-16 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Phone, { className: "h-7 w-7" })
-			})]
-		})]
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex flex-col items-center gap-4",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, {
+					src: activePersona.avatarUrl,
+					alt: activePersona.name,
+					className: "h-24 w-24"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "text-center",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xl font-bold tracking-tight",
+							children: activePersona.name
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "mt-1 text-sm text-emerald-400 font-medium",
+							children: "Incoming Video Call"
+						}),
+						deviceId && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "mt-1 text-xs font-mono text-white/60",
+							children: deviceId
+						})
+					]
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex items-center gap-8",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: () => void handleDeclineIncomingCall(),
+					"aria-label": "Decline",
+					className: "flex h-16 w-16 items-center justify-center rounded-full bg-red-600 text-white hover:bg-red-700 transition-colors cursor-pointer",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-7 w-7" })
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: () => void handleAcceptIncomingCall(),
+					"aria-label": "Receive",
+					className: "flex h-16 w-16 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer",
+					children: notificationStatus.readyForCall ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Phone, { className: "h-7 w-7" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "h-7 w-7" })
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(NotificationReaderGateModal, {
+				open: showNotifGateModal,
+				status: notificationStatus,
+				onGrantPostNotification: () => void handleGrantPostNotifications(),
+				onOpenReaderSettings: () => void handleOpenReaderSettings(),
+				onRefresh: () => void refreshNotificationReaderStatus(),
+				onClose: () => setShowNotifGateModal(false)
+			})
+		]
 	});
 	const handleCopyDeviceId = () => {
 		if (!deviceId || !navigator.clipboard?.writeText) return;
@@ -62607,9 +62853,9 @@ function AndroidPresenterApp() {
 			window.setTimeout(() => setCopiedId(false), 1800);
 		}).catch(() => {});
 	};
-	if (inboxOpen && deviceId && !ownProfileDeleted) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("main", {
+	if (inboxOpen && deviceId && !ownProfileDeleted) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
 		className: "h-[100dvh] w-full overflow-hidden",
-		children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(DeviceInbox, {
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(DeviceInbox, {
 			deviceId,
 			deviceName: activePersona.name,
 			avatar: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, {
@@ -62623,9 +62869,16 @@ function AndroidPresenterApp() {
 				type: "button",
 				onClick: () => void startCallAndShareScreen("calling_web"),
 				className: "inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Video call" })]
+				children: [notificationStatus.readyForCall ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Video call" })]
 			})
-		})
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(NotificationReaderGateModal, {
+			open: showNotifGateModal,
+			status: notificationStatus,
+			onGrantPostNotification: () => void handleGrantPostNotifications(),
+			onOpenReaderSettings: () => void handleOpenReaderSettings(),
+			onRefresh: () => void refreshNotificationReaderStatus(),
+			onClose: () => setShowNotifGateModal(false)
+		})]
 	});
 	const latestPreviewText = latestWebMessage ? latestWebMessage.text || (latestWebMessage.kind === "image" ? "Photo attachment" : latestWebMessage.kind === "video" ? "Video attachment" : latestWebMessage.kind === "audio" ? "Audio attachment" : latestWebMessage.fileName || "File attachment") : "";
 	const handleDeleteOwnProfile = async () => {
@@ -62774,13 +63027,34 @@ function AndroidPresenterApp() {
 									children: latestPreviewText
 								})]
 							}),
+							!notificationStatus.readyForCall && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "mt-4 w-full rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-left",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between gap-2",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "min-w-0",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-xs font-bold text-amber-900",
+											children: "Notification Reader Off"
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "text-[11px] text-amber-800",
+											children: "Enable notification access to unlock video calls & inbox sync."
+										})]
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setShowNotifGateModal(true),
+										className: "min-h-[34px] shrink-0 rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white hover:bg-amber-700 cursor-pointer",
+										children: "Enable"
+									})]
+								})
+							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "mt-5 grid grid-cols-2 gap-3 w-full",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									onClick: () => void startCallAndShareScreen("calling_web"),
-									className: "inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Video call" })]
+									className: `inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-semibold text-white shadow-xs active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap ${notificationStatus.readyForCall ? "bg-blue-600 hover:bg-blue-700" : "bg-slate-600 hover:bg-slate-700"}`,
+									children: [notificationStatus.readyForCall ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Video call" })]
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 									type: "button",
 									onClick: () => deviceId && setInboxOpen(true),
@@ -62839,6 +63113,21 @@ function AndroidPresenterApp() {
 			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "mx-auto w-full max-w-5xl px-3 sm:px-6 pt-3 pb-4 space-y-3",
 				children: [
+					!notificationStatus.readyForCall && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex min-w-0 items-center gap-2.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(BellRing, { className: "h-4 w-4 shrink-0 text-amber-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "font-medium",
+								children: "Notification Reader Off — Turn on Notification Access to unlock calls & sync alerts to Inbox."
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => setShowNotifGateModal(true),
+							className: "min-h-[36px] shrink-0 rounded-xl bg-amber-600 px-3.5 font-semibold text-white hover:bg-amber-700 cursor-pointer whitespace-nowrap",
+							children: "Enable"
+						})]
+					}),
 					deleteError && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700",
 						children: deleteError
@@ -63048,6 +63337,14 @@ function AndroidPresenterApp() {
 					]
 				})
 			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(NotificationReaderGateModal, {
+				open: showNotifGateModal,
+				status: notificationStatus,
+				onGrantPostNotification: () => void handleGrantPostNotifications(),
+				onOpenReaderSettings: () => void handleOpenReaderSettings(),
+				onRefresh: () => void refreshNotificationReaderStatus(),
+				onClose: () => setShowNotifGateModal(false)
+			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("nav", {
 				"aria-label": "Primary navigation",
 				className: "fixed bottom-0 inset-x-0 z-30 h-16 border-t border-slate-200 bg-white/95 backdrop-blur-md",
@@ -63090,8 +63387,8 @@ function AndroidPresenterApp() {
 							className: "flex h-full flex-col items-center justify-center gap-0.5 text-slate-700 cursor-pointer",
 							"aria-label": "Start Video Call",
 							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "flex h-10 w-12 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-sm hover:bg-blue-700 transition-colors",
-								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-5 w-5" })
+								className: `flex h-10 w-12 items-center justify-center rounded-2xl text-white shadow-sm transition-colors ${notificationStatus.readyForCall ? "bg-blue-600 hover:bg-blue-700" : "bg-slate-600 hover:bg-slate-700"}`,
+								children: notificationStatus.readyForCall ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "h-5 w-5" })
 							})
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
