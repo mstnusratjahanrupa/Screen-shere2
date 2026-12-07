@@ -95,7 +95,7 @@ async function triggerDownload(
   }
 
   const downloadUrl =
-    url.includes('/api/media/') && !url.includes('download=1')
+    (url.includes('/api/media/') || url.includes('/api/telegram/file/')) && !url.includes('download=1')
       ? `${url}${url.includes('?') ? '&' : '?'}download=1`
       : url;
 
@@ -570,7 +570,7 @@ export function DeviceInbox({
         const kind = classifyFileKind(file.name, file.type);
         if (kind !== 'image') {
           setErrorBanner(
-            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 15 MB.`,
+            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 20 MB.`,
           );
           continue;
         }
@@ -735,7 +735,7 @@ export function DeviceInbox({
         <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-blue-600/10 backdrop-blur-[2px] border-2 border-dashed border-blue-600">
           <div className="rounded-2xl bg-white px-6 py-4 text-center shadow-lg">
             <p className="text-sm font-semibold text-slate-900">Drop photo, video, or file to send</p>
-            <p className="mt-1 text-xs text-slate-500">Up to 15 MB per file</p>
+            <p className="mt-1 text-xs text-slate-500">Up to 20 MB per file (Telegram Bot Storage)</p>
           </div>
         </div>
       )}

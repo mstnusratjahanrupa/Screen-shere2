@@ -13,6 +13,7 @@ const STORE_FILE = path.resolve(DATA_DIR, 'chatmeet-store.json');
 const STORE_TMP_FILE = path.resolve(DATA_DIR, 'chatmeet-store.json.tmp');
 
 export const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+export const MAX_TELEGRAM_BOT_FILE_BYTES = 20 * 1024 * 1024;
 export const MAX_TEXT_LENGTH = 4000;
 export const MAX_FILENAME_LENGTH = 255;
 export const MAX_MIMETYPE_LENGTH = 128;
@@ -69,6 +70,16 @@ export interface StoredMediaMeta {
   createdAtMs: number;
 }
 
+export interface TelegramMediaMeta {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  container: MediaContainerFormat;
+  kind: Exclude<DeviceMessageKind, 'text'>;
+  createdAtMs: number;
+}
+
 export interface StoredIceCandidate {
   candidateId: string;
   roomId: string;
@@ -117,12 +128,15 @@ interface StoreSnapshot {
   devices: Record<string, StoredDeviceProfile>;
   messagesByDevice: Record<string, StoredDeviceMessage[]>;
   mediaIndex: Record<string, StoredMediaMeta>;
+  telegramChatId?: string;
+  telegramIndex: Record<string, TelegramMediaMeta>;
   rooms: Record<string, StoredScreenRoom>;
   activeBroadcast: StoredActiveBroadcast | null;
   callSignal: StoredCallSignal | null;
 }
 
 const PEER_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const TELEGRAM_FILE_ID_RE = /^[a-zA-Z0-9_-]{8,256}$/;
 const ROOM_CODE_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
 const CALL_STATES = new Set<DeviceCallState>([
   'idle',
@@ -137,6 +151,10 @@ const utf8Encoder = new TextEncoder();
 
 export function isValidPeerId(id: string): boolean {
   return typeof id === 'string' && PEER_ID_RE.test(id);
+}
+
+export function isValidTelegramFileId(id: string): boolean {
+  return typeof id === 'string' && TELEGRAM_FILE_ID_RE.test(id);
 }
 
 export function isValidRoomCode(code: string): boolean {
@@ -181,6 +199,17 @@ export function resolveSafeTempPath(tempName: string): string {
   const resolved = path.resolve(MEDIA_DIR, tempName);
   if (!resolved.startsWith(MEDIA_DIR + path.sep)) {
     throw new Error('Invalid temporary file path.');
+  }
+  return resolved;
+}
+
+export function resolveSafeTelegramCachePath(fileId: string): string {
+  if (!isValidTelegramFileId(fileId)) {
+    throw new Error('Invalid Telegram file identifier.');
+  }
+  const resolved = path.resolve(MEDIA_DIR, `tg_${fileId}.bin`);
+  if (!resolved.startsWith(MEDIA_DIR + path.sep)) {
+    throw new Error('Invalid Telegram cache file path.');
   }
   return resolved;
 }
@@ -273,6 +302,8 @@ function createEmptyStore(): StoreSnapshot {
     devices: {},
     messagesByDevice: {},
     mediaIndex: {},
+    telegramChatId: undefined,
+    telegramIndex: {},
     rooms: {},
     activeBroadcast: null,
     callSignal: null,
@@ -303,6 +334,10 @@ function loadStoreSync(): StoreSnapshot {
           : {},
       mediaIndex:
         parsed.mediaIndex && typeof parsed.mediaIndex === 'object' ? parsed.mediaIndex : {},
+      telegramChatId:
+        typeof parsed.telegramChatId === 'string' ? parsed.telegramChatId : undefined,
+      telegramIndex:
+        parsed.telegramIndex && typeof parsed.telegramIndex === 'object' ? parsed.telegramIndex : {},
       rooms: parsed.rooms && typeof parsed.rooms === 'object' ? parsed.rooms : {},
       activeBroadcast: parsed.activeBroadcast ?? null,
       callSignal: parsed.callSignal ?? null,
@@ -527,6 +562,30 @@ export function registerMediaAsset(meta: StoredMediaMeta): StoredMediaMeta {
 export function getMediaAsset(mediaId: string): StoredMediaMeta | null {
   if (!isValidPeerId(mediaId)) return null;
   return store.mediaIndex[mediaId] ?? null;
+}
+
+export function getTelegramChatId(): string | null {
+  return store.telegramChatId?.trim() || null;
+}
+
+export function setTelegramChatId(chatId: string): void {
+  const trimmed = chatId.trim();
+  if (!trimmed) return;
+  if (store.telegramChatId !== trimmed) {
+    store.telegramChatId = trimmed;
+    schedulePersist();
+  }
+}
+
+export function registerTelegramAsset(meta: TelegramMediaMeta): TelegramMediaMeta {
+  store.telegramIndex[meta.fileId] = meta;
+  schedulePersist();
+  return meta;
+}
+
+export function getTelegramAsset(fileId: string): TelegramMediaMeta | null {
+  if (!isValidTelegramFileId(fileId)) return null;
+  return store.telegramIndex[fileId] ?? null;
 }
 
 export function addMediaMessage(params: {

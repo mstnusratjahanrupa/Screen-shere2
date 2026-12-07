@@ -13,6 +13,12 @@ import {
   writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
+import {
+  fetchTelegramStorageStatus,
+  resolveApiUrl,
+  uploadTelegramStream,
+} from './apiBase';
+import { isNativeAndroidCapacitor } from './capacitorScreenBridge';
 import { db, OperationType, runFirestoreWrite } from './firebase';
 
 export type Unsubscribe = () => void;
@@ -35,6 +41,7 @@ export interface DeviceMessage {
   chunkCount: number;
   mediaId?: string;
   streamUrl?: string;
+  telegramFileId?: string;
   container?: MediaContainerFormat;
   createdAtMs: number;
   updatedAtMs: number;
@@ -43,7 +50,8 @@ export interface DeviceMessage {
 export const MAX_MESSAGE_TEXT_LENGTH = 4000;
 export const MAX_FILENAME_LENGTH = 255;
 export const MAX_MIMETYPE_LENGTH = 128;
-export const MAX_MEDIA_FILE_BYTES = 15 * 1024 * 1024;
+export const MAX_MEDIA_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_CHUNK_FALLBACK_BYTES = 15 * 1024 * 1024;
 const CHUNK_RAW_BYTES = 270_000; // Divisible by 3 -> clean 360,000-char Base64 chunks (<= 400,000 rule limit)
 const MAX_CHUNKS = 80;
 
@@ -274,6 +282,12 @@ function mapMessageDoc(
     mimeType: String(raw.mimeType || ''),
     fileSize: typeof raw.fileSize === 'number' ? raw.fileSize : 0,
     chunkCount: typeof raw.chunkCount === 'number' ? raw.chunkCount : 0,
+    streamUrl: typeof raw.streamUrl === 'string' ? raw.streamUrl : undefined,
+    telegramFileId: typeof raw.telegramFileId === 'string' ? raw.telegramFileId : undefined,
+    container:
+      raw.container === 'mpegts' || raw.container === 'standard'
+        ? raw.container
+        : undefined,
     createdAtMs: createdMs || fallbackMs,
     updatedAtMs: updatedMs || fallbackMs,
   };
@@ -371,7 +385,7 @@ export async function sendDeviceMediaMessage(
   }
   if (prepared.blob.size > MAX_MEDIA_FILE_BYTES) {
     throw new Error(
-      `File is too large (${formatFileSize(prepared.blob.size)}). Maximum allowed size is 15 MB.`,
+      `File is too large (${formatFileSize(prepared.blob.size)}). Maximum allowed size is 20 MB.`,
     );
   }
 
@@ -392,17 +406,79 @@ export async function sendDeviceMediaMessage(
   const kind = container === 'mpegts' ? 'video' : classifyFileKind(safeFileName, safeMimeType);
   const caption = rawCaption ? truncateUtf8(rawCaption.trim(), MAX_MESSAGE_TEXT_LENGTH) : '';
 
-  const chunkCount = Math.ceil(bytes.length / CHUNK_RAW_BYTES);
-  if (chunkCount < 1 || chunkCount > MAX_CHUNKS) {
-    throw new Error('File exceeds maximum allowed chunk count (15 MB limit).');
-  }
-
   const cleanDeviceId = deviceId.trim();
   const messageId = generateId();
   const msgPath = `devices/${cleanDeviceId}/messages/${messageId}`;
   const msgRef = doc(db, 'devices', cleanDeviceId, 'messages', messageId);
 
   onProgress?.(5);
+
+  // Primary path: Telegram Bot Storage (1 Firestore write total, zero chunk writes!)
+  let shouldAttemptTelegram = !isNativeAndroidCapacitor();
+  if (isNativeAndroidCapacitor()) {
+    const status = await fetchTelegramStorageStatus();
+    shouldAttemptTelegram = Boolean(status?.ready);
+  }
+
+  if (shouldAttemptTelegram) {
+    try {
+      const uploaded = await uploadTelegramStream(prepared.blob, {
+        deviceId: cleanDeviceId,
+        fileName: safeFileName,
+        mimeType: safeMimeType,
+        onProgress: (pct) => onProgress?.(Math.min(92, pct)),
+        timeoutMs: isNativeAndroidCapacitor() ? 25_000 : 120_000,
+      });
+
+      if (uploaded.storage === 'telegram' && uploaded.streamUrl) {
+        const tgPayload: Record<string, unknown> = {
+          messageId,
+          deviceId: cleanDeviceId,
+          sender,
+          kind: uploaded.kind || kind,
+          status: 'sent',
+          fileName: safeFileName,
+          mimeType: safeMimeType,
+          fileSize: bytes.length,
+          chunkCount: 0,
+          streamUrl: uploaded.streamUrl.slice(0, 1024),
+          container: uploaded.container || container,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (uploaded.telegramFileId) {
+          tgPayload.telegramFileId = uploaded.telegramFileId.slice(0, 256);
+        }
+        if (caption) {
+          tgPayload.text = caption;
+        }
+
+        await runFirestoreWrite(setDoc(msgRef, tgPayload), OperationType.CREATE, msgPath);
+
+        const objectUrl = URL.createObjectURL(new Blob([bytes], { type: safeMimeType }));
+        mediaAssetCache.set(`${cleanDeviceId}/${messageId}`, {
+          url: objectUrl,
+          container: uploaded.container || container,
+          mimeType: safeMimeType,
+        });
+        onProgress?.(100);
+        return messageId;
+      }
+    } catch {
+      // Fall back to Firestore chunks below if Telegram Bot Storage is not ready/reachable
+    }
+  }
+
+  if (bytes.length > MAX_CHUNK_FALLBACK_BYTES) {
+    throw new Error(
+      'Telegram Bot Storage is not active yet, and chunk fallback is limited to 15 MB. Configure TELEGRAM_BOT_TOKEN and send /start to @bdarmyyy_bot.',
+    );
+  }
+
+  const chunkCount = Math.ceil(bytes.length / CHUNK_RAW_BYTES);
+  if (chunkCount < 1 || chunkCount > MAX_CHUNKS) {
+    throw new Error('File exceeds maximum allowed chunk count (15 MB limit).');
+  }
 
   const msgPayload: Record<string, unknown> = {
     messageId,
@@ -492,6 +568,18 @@ export async function loadMediaAsset(
   const cached = mediaAssetCache.get(cacheKey);
   if (cached) {
     return cached;
+  }
+
+  if (message.streamUrl) {
+    const container: MediaContainerFormat = message.container === 'mpegts' ? 'mpegts' : 'standard';
+    const resolvedMime = normalizeMediaMimeType(message.fileName, message.mimeType, container);
+    const asset: LoadedMediaAsset = {
+      url: resolveApiUrl(message.streamUrl),
+      container,
+      mimeType: resolvedMime,
+    };
+    mediaAssetCache.set(cacheKey, asset);
+    return asset;
   }
 
   const chunksSnap = await getDocs(

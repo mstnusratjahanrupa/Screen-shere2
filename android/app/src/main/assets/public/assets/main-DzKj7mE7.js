@@ -1,4 +1,4 @@
-import { a as Capacitor, i as registerSW, n as App, o as require_client, r as require_jsx_runtime, s as require_react, t as ErrorBoundary } from "./src-DGdQqktC.js";
+import { a as Capacitor, i as registerSW, n as App, o as require_client, r as require_jsx_runtime, s as require_react, t as ErrorBoundary } from "./src-6_JCLX3b.js";
 // src/main.tsx
 var import_react = require_react();
 var import_client = require_client();

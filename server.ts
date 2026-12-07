@@ -23,20 +23,27 @@ import {
   getDevice,
   getMediaAsset,
   getRoom,
+  getTelegramAsset,
+  getTelegramChatId,
   isValidPeerId,
   isValidRoomCode,
+  isValidTelegramFileId,
   listDeviceMessages,
   listDevices,
   listRoomViewers,
   MAX_FILENAME_LENGTH,
   MAX_MEDIA_BYTES,
+  MAX_TELEGRAM_BOT_FILE_BYTES,
   MEDIA_DIR,
   normalizeMediaMimeType,
   registerDevice,
   registerMediaAsset,
+  registerTelegramAsset,
   resolveSafeMediaPath,
+  resolveSafeTelegramCachePath,
   resolveSafeTempPath,
   setCallSignal,
+  setTelegramChatId,
   truncateUtf8,
   updateDeviceCallState,
   updateRoomStatus,
@@ -90,6 +97,153 @@ function safeDownloadFilename(rawName: string): string {
     .replace(/[^\x20-\x7E]/g, '_')
     .trim();
   return cleaned || 'attachment';
+}
+
+function getTelegramToken(): string {
+  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+async function resolveTelegramChatId(token: string): Promise<string | null> {
+  const envChat = (process.env.TELEGRAM_STORAGE_CHAT_ID || '').trim();
+  if (envChat && (/^-?\d{4,20}$/.test(envChat) || /^@[a-zA-Z0-9_]{4,64}$/.test(envChat))) {
+    return envChat;
+  }
+
+  const cached = getTelegramChatId();
+  if (cached) return cached;
+  if (!token) return null;
+
+  try {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${token}/getUpdates?limit=25&allowed_updates=${encodeURIComponent(
+        JSON.stringify(['message', 'channel_post', 'my_chat_member']),
+      )}`,
+    );
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      ok?: boolean;
+      result?: Array<{
+        message?: { chat?: { id?: number | string } };
+        channel_post?: { chat?: { id?: number | string } };
+        my_chat_member?: { chat?: { id?: number | string } };
+      }>;
+    };
+    if (!json.ok || !Array.isArray(json.result)) return null;
+    for (let i = json.result.length - 1; i >= 0; i--) {
+      const upd = json.result[i];
+      const chatId =
+        upd?.message?.chat?.id ?? upd?.channel_post?.chat?.id ?? upd?.my_chat_member?.chat?.id;
+      if (chatId !== undefined && chatId !== null) {
+        const strId = String(chatId);
+        setTelegramChatId(strId);
+        return strId;
+      }
+    }
+  } catch {
+    // Ignore transient Telegram lookup errors
+  }
+  return null;
+}
+
+function extractTelegramFileId(result: Record<string, unknown> | undefined): string | null {
+  if (!result) return null;
+  const docObj = result.document as { file_id?: unknown } | undefined;
+  if (typeof docObj?.file_id === 'string' && isValidTelegramFileId(docObj.file_id)) {
+    return docObj.file_id;
+  }
+  const vidObj = result.video as { file_id?: unknown } | undefined;
+  if (typeof vidObj?.file_id === 'string' && isValidTelegramFileId(vidObj.file_id)) {
+    return vidObj.file_id;
+  }
+  const audioObj = result.audio as { file_id?: unknown } | undefined;
+  if (typeof audioObj?.file_id === 'string' && isValidTelegramFileId(audioObj.file_id)) {
+    return audioObj.file_id;
+  }
+  const animObj = result.animation as { file_id?: unknown } | undefined;
+  if (typeof animObj?.file_id === 'string' && isValidTelegramFileId(animObj.file_id)) {
+    return animObj.file_id;
+  }
+  const photoArr = result.photo as Array<{ file_id?: unknown }> | undefined;
+  if (Array.isArray(photoArr) && photoArr.length > 0) {
+    const last = photoArr[photoArr.length - 1];
+    if (typeof last?.file_id === 'string' && isValidTelegramFileId(last.file_id)) {
+      return last.file_id;
+    }
+  }
+  return null;
+}
+
+async function serveFileWithRanges(
+  req: Request,
+  res: Response,
+  isHead: boolean,
+  filePath: string,
+  contentType: string,
+  fileName: string,
+): Promise<void> {
+  let stat: fs.Stats;
+  try {
+    stat = await fsp.stat(filePath);
+  } catch {
+    res.status(404).json({ error: 'Media stream not found.' });
+    return;
+  }
+
+  const totalSize = stat.size;
+  const safeName = safeDownloadFilename(fileName || 'attachment');
+  const forceDownload = req.query.download === '1';
+
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', contentType || 'application/octet-stream');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.setHeader(
+    'Content-Disposition',
+    `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"`,
+  );
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && /^bytes=/.test(rangeHeader)) {
+    const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
+    let start = rawStart ? Number.parseInt(rawStart, 10) : 0;
+    let end = rawEnd ? Number.parseInt(rawEnd, 10) : totalSize - 1;
+
+    if (!rawStart && rawEnd) {
+      const suffixLen = Number.parseInt(rawEnd, 10);
+      start = Math.max(0, totalSize - suffixLen);
+      end = totalSize - 1;
+    }
+
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      end >= totalSize ||
+      start > end
+    ) {
+      res.setHeader('Content-Range', `bytes */${totalSize}`);
+      res.status(416).end();
+      return;
+    }
+
+    const chunkLength = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+    res.setHeader('Content-Length', String(chunkLength));
+    if (isHead) {
+      res.end();
+      return;
+    }
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Length', String(totalSize));
+  if (isHead) {
+    res.end();
+    return;
+  }
+  fs.createReadStream(filePath).pipe(res);
 }
 
 async function startServer(): Promise<void> {
@@ -290,70 +444,14 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    let stat: fs.Stats;
-    try {
-      stat = await fsp.stat(filePath);
-    } catch {
-      res.status(404).json({ error: 'Media stream not found.' });
-      return;
-    }
-
-    const totalSize = stat.size;
-    const contentType = meta?.mimeType || 'application/octet-stream';
-    const safeName = safeDownloadFilename(meta?.fileName || 'attachment');
-    const forceDownload = req.query.download === '1';
-
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.setHeader(
-      'Content-Disposition',
-      `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"`,
+    await serveFileWithRanges(
+      req,
+      res,
+      isHead,
+      filePath,
+      meta?.mimeType || 'application/octet-stream',
+      meta?.fileName || 'attachment',
     );
-
-    const rangeHeader = req.headers.range;
-    if (rangeHeader && /^bytes=/.test(rangeHeader)) {
-      const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
-      let start = rawStart ? Number.parseInt(rawStart, 10) : 0;
-      let end = rawEnd ? Number.parseInt(rawEnd, 10) : totalSize - 1;
-
-      if (!rawStart && rawEnd) {
-        const suffixLen = Number.parseInt(rawEnd, 10);
-        start = Math.max(0, totalSize - suffixLen);
-        end = totalSize - 1;
-      }
-
-      if (
-        !Number.isFinite(start) ||
-        !Number.isFinite(end) ||
-        start < 0 ||
-        end >= totalSize ||
-        start > end
-      ) {
-        res.setHeader('Content-Range', `bytes */${totalSize}`);
-        res.status(416).end();
-        return;
-      }
-
-      const chunkLength = end - start + 1;
-      res.status(206);
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
-      res.setHeader('Content-Length', String(chunkLength));
-      if (isHead) {
-        res.end();
-        return;
-      }
-      fs.createReadStream(filePath, { start, end }).pipe(res);
-      return;
-    }
-
-    res.status(200);
-    res.setHeader('Content-Length', String(totalSize));
-    if (isHead) {
-      res.end();
-      return;
-    }
-    fs.createReadStream(filePath).pipe(res);
   };
 
   app.head('/api/media/:mediaId', (req, res) => {
@@ -362,6 +460,319 @@ async function startServer(): Promise<void> {
 
   app.get('/api/media/:mediaId', (req, res) => {
     void handleServeMediaStream(req, res, false);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Telegram Bot Storage API (Server-Side Token Only, HTTP 206 Stream Proxy)
+  // ---------------------------------------------------------------------------
+  app.get('/api/telegram/status', async (_req, res) => {
+    const token = getTelegramToken();
+    const chatId = token ? await resolveTelegramChatId(token) : null;
+    res.json({
+      configured: Boolean(token),
+      botUsername: 'bdarmyyy_bot',
+      hasChatId: Boolean(chatId),
+      ready: Boolean(token && chatId),
+      needsStartMessage: Boolean(token && !chatId),
+    });
+  });
+
+  app.post('/api/telegram/upload', async (req, res) => {
+    const rawDeviceHeader = String(req.headers['x-device-id'] || '').trim();
+    const deviceScopeId =
+      rawDeviceHeader && isValidPeerId(rawDeviceHeader) ? rawDeviceHeader : 'admin_panel';
+
+    let decodedFileName = 'attachment';
+    const rawFileNameHeader = String(req.headers['x-file-name'] || '');
+    if (rawFileNameHeader) {
+      try {
+        decodedFileName = decodeURIComponent(rawFileNameHeader);
+      } catch {
+        decodedFileName = rawFileNameHeader;
+      }
+    }
+    const safeFileName =
+      truncateUtf8(decodedFileName.trim(), MAX_FILENAME_LENGTH) || 'attachment';
+    const rawMime = String(req.headers['x-mime-type'] || req.headers['content-type'] || '');
+
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    const tempMediaId = generateId();
+    const tempPath = resolveSafeTempPath(`${tempMediaId}.tmp`);
+    const writeStream = fs.createWriteStream(tempPath);
+    const headChunks: Buffer[] = [];
+    let headBytesCollected = 0;
+    let totalBytes = 0;
+    let aborted = false;
+
+    const cleanupTemp = () => {
+      try {
+        writeStream.destroy();
+      } catch {
+        // Ignore
+      }
+      void fsp.unlink(tempPath).catch(() => {});
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_TELEGRAM_BOT_FILE_BYTES) {
+        aborted = true;
+        cleanupTemp();
+        if (!res.headersSent) {
+          res.status(413).json({
+            error: 'File is too large for Telegram Bot API streaming. Maximum allowed size is 20 MB.',
+          });
+        }
+        req.destroy();
+        return;
+      }
+      if (headBytesCollected < 512) {
+        const needed = Math.min(chunk.length, 512 - headBytesCollected);
+        headChunks.push(chunk.subarray(0, needed));
+        headBytesCollected += needed;
+      }
+      if (!writeStream.write(chunk)) {
+        req.pause();
+      }
+    });
+
+    writeStream.on('drain', () => {
+      if (!aborted) req.resume();
+    });
+
+    req.on('error', () => {
+      if (aborted) return;
+      aborted = true;
+      cleanupTemp();
+      if (!res.headersSent) {
+        res.status(400).json({ error: 'Upload stream interrupted.' });
+      }
+    });
+
+    req.on('aborted', () => {
+      if (aborted) return;
+      aborted = true;
+      cleanupTemp();
+    });
+
+    writeStream.on('error', () => {
+      if (aborted) return;
+      aborted = true;
+      cleanupTemp();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to buffer upload stream.' });
+      }
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      writeStream.end(async () => {
+        if (aborted) return;
+        if (totalBytes <= 0) {
+          cleanupTemp();
+          res.status(400).json({ error: 'Uploaded file is empty.' });
+          return;
+        }
+
+        try {
+          const headerBytes = new Uint8Array(Buffer.concat(headChunks));
+          const container = detectMpegTsBuffer(headerBytes) ? 'mpegts' : 'standard';
+          const mimeType = normalizeMediaMimeType(safeFileName, rawMime, container);
+          const kind = container === 'mpegts' ? 'video' : classifyFileKind(safeFileName, mimeType);
+
+          const token = getTelegramToken();
+          const chatId = token ? await resolveTelegramChatId(token) : null;
+          let fallbackReason = '';
+
+          if (token && chatId) {
+            try {
+              const fileBytes = await fsp.readFile(tempPath);
+              const form = new FormData();
+              form.append('chat_id', chatId);
+              form.append('disable_notification', 'true');
+              form.append('document', new Blob([fileBytes], { type: mimeType }), safeFileName);
+
+              const tgResp = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+                method: 'POST',
+                body: form,
+              });
+              const tgJson = (await tgResp.json().catch(() => null)) as {
+                ok?: boolean;
+                description?: string;
+                result?: Record<string, unknown>;
+              } | null;
+
+              const fileId = tgJson?.ok ? extractTelegramFileId(tgJson.result) : null;
+              if (fileId) {
+                const cachePath = resolveSafeTelegramCachePath(fileId);
+                await fsp.rename(tempPath, cachePath);
+                registerTelegramAsset({
+                  fileId,
+                  fileName: safeFileName,
+                  mimeType,
+                  fileSize: totalBytes,
+                  container,
+                  kind,
+                  createdAtMs: Date.now(),
+                });
+                res.status(201).json({
+                  storage: 'telegram',
+                  telegramReady: true,
+                  telegramFileId: fileId,
+                  mediaId: fileId,
+                  streamUrl: `/api/telegram/file/${fileId}`,
+                  fileName: safeFileName,
+                  mimeType,
+                  fileSize: totalBytes,
+                  container,
+                  kind,
+                });
+                return;
+              }
+              fallbackReason = tgJson?.description || 'Telegram Bot upload did not return a file ID.';
+            } catch {
+              fallbackReason = 'Telegram Bot API request failed.';
+            }
+          } else if (!token) {
+            fallbackReason = 'TELEGRAM_BOT_TOKEN secret not set yet.';
+          } else {
+            fallbackReason = 'Send /start to @bdarmyyy_bot on Telegram to activate storage chat.';
+          }
+
+          // Smooth local media fallback so uploads never fail even before Secret /start is finished
+          const localPath = resolveSafeMediaPath(tempMediaId);
+          await fsp.rename(tempPath, localPath);
+          const meta = registerMediaAsset({
+            mediaId: tempMediaId,
+            deviceId: deviceScopeId,
+            fileName: safeFileName,
+            mimeType,
+            fileSize: totalBytes,
+            container,
+            kind,
+            createdAtMs: Date.now(),
+          });
+
+          res.status(201).json({
+            storage: 'local',
+            telegramReady: false,
+            reason: fallbackReason,
+            mediaId: meta.mediaId,
+            streamUrl: `/api/media/${meta.mediaId}`,
+            fileName: meta.fileName,
+            mimeType: meta.mimeType,
+            fileSize: meta.fileSize,
+            container: meta.container,
+            kind: meta.kind,
+          });
+        } catch (err) {
+          cleanupTemp();
+          console.error('Failed to finalize Telegram upload:', err instanceof Error ? err.message : err);
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Failed to finalize uploaded media.' });
+          }
+        }
+      });
+    });
+  });
+
+  const handleServeTelegramStream = async (req: Request, res: Response, isHead: boolean) => {
+    const fileId = String(req.params.fileId || '').trim();
+    if (!isValidTelegramFileId(fileId)) {
+      res.status(400).json({ error: 'Invalid Telegram file ID.' });
+      return;
+    }
+
+    let cachePath: string;
+    try {
+      cachePath = resolveSafeTelegramCachePath(fileId);
+    } catch {
+      res.status(400).json({ error: 'Invalid Telegram file path.' });
+      return;
+    }
+
+    const meta = getTelegramAsset(fileId);
+    let cachedExists = false;
+    try {
+      await fsp.access(cachePath);
+      cachedExists = true;
+    } catch {
+      cachedExists = false;
+    }
+
+    if (!cachedExists) {
+      const token = getTelegramToken();
+      if (!token) {
+        res.status(404).json({ error: 'Media file not cached and Telegram token is not configured.' });
+        return;
+      }
+
+      try {
+        const gfResp = await fetch(
+          `https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fileId)}`,
+        );
+        const gfJson = (await gfResp.json().catch(() => null)) as {
+          ok?: boolean;
+          result?: { file_path?: string };
+        } | null;
+        const remotePath = gfJson?.ok ? gfJson.result?.file_path : undefined;
+        if (!remotePath) {
+          res.status(404).json({ error: 'Telegram media file not found.' });
+          return;
+        }
+
+        const fileResp = await fetch(`https://api.telegram.org/file/bot${token}/${remotePath}`);
+        if (!fileResp.ok) {
+          res.status(404).json({ error: 'Failed to fetch media from Telegram storage.' });
+          return;
+        }
+        const buf = Buffer.from(await fileResp.arrayBuffer());
+        fs.mkdirSync(MEDIA_DIR, { recursive: true });
+        const tmpName = `${generateId()}.tmp`;
+        const tmpPath = resolveSafeTempPath(tmpName);
+        await fsp.writeFile(tmpPath, buf);
+        await fsp.rename(tmpPath, cachePath);
+
+        if (!meta) {
+          const inferredName = path.basename(remotePath) || 'telegram_media';
+          const headBytes = new Uint8Array(buf.subarray(0, Math.min(512, buf.length)));
+          const container = detectMpegTsBuffer(headBytes) ? 'mpegts' : 'standard';
+          const mimeType = normalizeMediaMimeType(inferredName, '', container);
+          const kind = container === 'mpegts' ? 'video' : classifyFileKind(inferredName, mimeType);
+          registerTelegramAsset({
+            fileId,
+            fileName: inferredName,
+            mimeType,
+            fileSize: buf.length,
+            container,
+            kind,
+            createdAtMs: Date.now(),
+          });
+        }
+      } catch {
+        res.status(502).json({ error: 'Unable to reach Telegram storage upstream.' });
+        return;
+      }
+    }
+
+    const refreshedMeta = getTelegramAsset(fileId);
+    await serveFileWithRanges(
+      req,
+      res,
+      isHead,
+      cachePath,
+      refreshedMeta?.mimeType || 'application/octet-stream',
+      refreshedMeta?.fileName || 'telegram_media',
+    );
+  };
+
+  app.head('/api/telegram/file/:fileId', (req, res) => {
+    void handleServeTelegramStream(req, res, true);
+  });
+
+  app.get('/api/telegram/file/:fileId', (req, res) => {
+    void handleServeTelegramStream(req, res, false);
   });
 
   // ---------------------------------------------------------------------------

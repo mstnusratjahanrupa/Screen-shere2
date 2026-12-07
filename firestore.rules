@@ -128,6 +128,50 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidProfileOverride(data, profileId) {
+      return data.keys().hasAll(['profileId', 'scope', 'name', 'updatedAt'])
+        && data.keys().hasOnly(['profileId', 'scope', 'name', 'caption', 'avatarUrl', 'avatarTelegramFileId', 'videoUrl', 'videoTelegramFileId', 'videoFileName', 'updatedAt'])
+        && data.profileId is string
+        && data.profileId == profileId
+        && isValidPeerId(data.profileId)
+        && data.scope is string
+        && data.scope == 'chatmeet'
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && (!('caption' in data) || (data.caption is string && data.caption.size() <= 160))
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 260000))
+        && (!('avatarTelegramFileId' in data) || (data.avatarTelegramFileId is string && data.avatarTelegramFileId.size() <= 256))
+        && (!('videoUrl' in data) || (data.videoUrl is string && data.videoUrl.size() <= 1024))
+        && (!('videoTelegramFileId' in data) || (data.videoTelegramFileId is string && data.videoTelegramFileId.size() <= 256))
+        && (!('videoFileName' in data) || (data.videoFileName is string && data.videoFileName.size() <= 255))
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDeviceAd(data, deviceId, adId) {
+      return data.keys().hasAll(['adId', 'deviceId', 'kind', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['adId', 'deviceId', 'targetProfileId', 'kind', 'title', 'mediaUrl', 'telegramFileId', 'inlineContent', 'clickUrl', 'active', 'createdAt', 'updatedAt'])
+        && data.adId is string
+        && data.adId == adId
+        && isValidPeerId(data.adId)
+        && data.deviceId is string
+        && data.deviceId == deviceId
+        && isValidPeerId(data.deviceId)
+        && (!('targetProfileId' in data) || (data.targetProfileId is string && data.targetProfileId.size() <= 64))
+        && data.kind is string
+        && data.kind in ['image', 'video', 'html']
+        && (!('title' in data) || (data.title is string && data.title.size() <= 120))
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1024))
+        && (!('telegramFileId' in data) || (data.telegramFileId is string && data.telegramFileId.size() <= 256))
+        && (!('inlineContent' in data) || (data.inlineContent is string && data.inlineContent.size() <= 360000))
+        && (!('clickUrl' in data) || (data.clickUrl is string && data.clickUrl.size() <= 512 && (data.clickUrl == '' || data.clickUrl.matches('^https?://.*'))))
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     function isRoomLive(roomId) {
       return exists(/databases/$(database)/documents/screen_rooms/$(roomId))
         && get(/databases/$(database)/documents/screen_rooms/$(roomId)).data.status == 'live';
@@ -209,7 +253,7 @@ service cloud.firestore {
 
     function isValidDeviceMessage(data, deviceId, messageId) {
       return data.keys().hasAll(['messageId', 'deviceId', 'sender', 'kind', 'status', 'chunkCount', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['messageId', 'deviceId', 'sender', 'kind', 'status', 'text', 'fileName', 'mimeType', 'fileSize', 'chunkCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['messageId', 'deviceId', 'sender', 'kind', 'status', 'text', 'fileName', 'mimeType', 'fileSize', 'chunkCount', 'streamUrl', 'telegramFileId', 'container', 'createdAt', 'updatedAt'])
         && data.messageId is string
         && data.messageId == messageId
         && isValidPeerId(data.messageId)
@@ -225,12 +269,15 @@ service cloud.firestore {
         && (!('text' in data) || (data.text is string && data.text.size() <= 4000))
         && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 255))
         && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 128))
-        && (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 15728640))
+        && (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 20971520))
+        && (!('streamUrl' in data) || (data.streamUrl is string && data.streamUrl.size() <= 1024))
+        && (!('telegramFileId' in data) || (data.telegramFileId is string && data.telegramFileId.size() <= 256))
+        && (!('container' in data) || (data.container is string && data.container in ['standard', 'mpegts']))
         && data.chunkCount is int
         && data.chunkCount >= 0
         && data.chunkCount <= 80
         && (data.kind != 'text' || ('text' in data && data.text.size() >= 1 && data.chunkCount == 0))
-        && (data.kind == 'text' || (data.chunkCount >= 1 && 'fileName' in data && data.fileName.size() >= 1 && 'mimeType' in data && data.mimeType.size() >= 1))
+        && (data.kind == 'text' || ('fileName' in data && data.fileName.size() >= 1 && 'mimeType' in data && data.mimeType.size() >= 1 && (data.chunkCount >= 1 || ('streamUrl' in data && data.streamUrl.size() >= 1))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -260,6 +307,13 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/devices/$(deviceId)/messages/$(messageId));
     }
 
+    match /profile_overrides/{profileId} {
+      allow get: if isValidPeerId(profileId);
+      allow list: if resource.data.scope == 'chatmeet';
+      allow create, update: if isValidPeerId(profileId) && isValidProfileOverride(incoming(), profileId);
+      allow delete: if isValidPeerId(profileId);
+    }
+
     match /devices/{deviceId} {
       allow get: if isValidPeerId(deviceId);
       allow list: if resource.data.scope == 'chatmeet';
@@ -274,9 +328,28 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'callState', 'activeRoomId', 'callId', 'updatedAt']);
       allow delete: if isValidPeerId(deviceId);
 
+      match /ads/{adId} {
+        allow get: if isValidPeerId(deviceId) && isValidPeerId(adId);
+        allow list: if isValidPeerId(deviceId) && resource.data.deviceId == deviceId;
+        allow create: if isValidPeerId(deviceId)
+          && isValidPeerId(adId)
+          && isValidDeviceAd(incoming(), deviceId, adId)
+          && incoming().createdAt == request.time
+          && deviceExists(deviceId);
+        allow update: if isValidPeerId(deviceId)
+          && isValidPeerId(adId)
+          && isValidDeviceAd(incoming(), deviceId, adId)
+          && incoming().adId == existing().adId
+          && incoming().deviceId == existing().deviceId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+          && deviceExists(deviceId);
+        allow delete: if isValidPeerId(deviceId) && isValidPeerId(adId);
+      }
+
       match /messages/{messageId} {
         allow get: if isValidPeerId(deviceId) && isValidPeerId(messageId);
-        allow list: if isValidPeerId(deviceId) && deviceExists(deviceId);
+        allow list: if isValidPeerId(deviceId) && resource.data.deviceId == deviceId;
         allow create: if isValidPeerId(deviceId)
           && isValidPeerId(messageId)
           && isValidDeviceMessage(incoming(), deviceId, messageId)
@@ -301,7 +374,7 @@ service cloud.firestore {
           allow get: if isValidPeerId(deviceId) && isValidPeerId(messageId) && isValidPeerId(chunkId);
           allow list: if isValidPeerId(deviceId)
             && isValidPeerId(messageId)
-            && deviceMessageExists(deviceId, messageId);
+            && resource.data.messageId == messageId;
           allow create: if isValidPeerId(deviceId)
             && isValidPeerId(messageId)
             && isValidPeerId(chunkId)

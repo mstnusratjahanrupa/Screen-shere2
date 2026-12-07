@@ -236,6 +236,138 @@
       },
       "required": ["deviceId", "name", "scope", "callState", "createdAt", "updatedAt"]
     },
+    "ProfileOverride": {
+      "title": "ProfileOverride",
+      "description": "Custom avatar photo, call-frame video, and display metadata uploaded from the website admin panel for any of the 1,000 profiles.",
+      "type": "object",
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Discover profile ID matching the document ID (e.g. profile_0001)."
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["chatmeet"],
+          "description": "Partition scope for listing customized profiles."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Custom display name for the profile."
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Custom profile bio or status caption."
+        },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 260000,
+          "description": "Profile avatar stream URL or compact compressed data URI."
+        },
+        "avatarTelegramFileId": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Telegram Bot Storage file_id for the avatar photo."
+        },
+        "videoUrl": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Stream URL for the profile call-frame video."
+        },
+        "videoTelegramFileId": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Telegram Bot Storage file_id for the profile video."
+        },
+        "videoFileName": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Original filename of the uploaded profile video."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest profile update."
+        }
+      },
+      "required": ["profileId", "scope", "name", "updatedAt"]
+    },
+    "DeviceAd": {
+      "title": "DeviceAd",
+      "description": "Targeted image, video, or HTML page ad pushed from the website admin panel to a specific registered device.",
+      "type": "object",
+      "properties": {
+        "adId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique ad identifier matching the document ID."
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target device ID."
+        },
+        "targetProfileId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional specific Discover profile ID on that device, or empty for any active profile."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["image", "video", "html"],
+          "description": "Ad media format."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional ad headline."
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Telegram stream or external HTTP(S) media URL for image/video ads."
+        },
+        "telegramFileId": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Telegram Bot Storage file_id if stored via Telegram."
+        },
+        "inlineContent": {
+          "type": "string",
+          "maxLength": 360000,
+          "description": "Inline HTML document markup for HTML ads or compact compressed image fallback."
+        },
+        "clickUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional external destination URL opened when tapping the ad."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the ad is currently active on the target device."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the ad was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the ad was updated."
+        }
+      },
+      "required": ["adId", "deviceId", "kind", "active", "createdAt", "updatedAt"]
+    },
     "DeviceMessage": {
       "title": "DeviceMessage",
       "description": "Real-time inbox message or media attachment metadata exchanged between the website and a registered device.",
@@ -268,7 +400,7 @@
         "status": {
           "type": "string",
           "enum": ["uploading", "sent"],
-          "description": "Delivery readiness state; media messages become 'sent' after all chunks are written."
+          "description": "Delivery readiness state."
         },
         "text": {
           "type": "string",
@@ -291,7 +423,22 @@
         },
         "chunkCount": {
           "type": "number",
-          "description": "Number of base64 chunks stored in the chunks subcollection (0 for text-only messages)."
+          "description": "Number of base64 chunks stored in the chunks subcollection (0 for text or Telegram/stream attachments)."
+        },
+        "streamUrl": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "External or Telegram Bot Storage stream path for the media attachment."
+        },
+        "telegramFileId": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Telegram Bot Storage file_id when stored via Telegram."
+        },
+        "container": {
+          "type": "string",
+          "enum": ["standard", "mpegts"],
+          "description": "Media container format hint."
         },
         "createdAt": {
           "type": "string",
@@ -350,9 +497,17 @@
       "schema": { "$ref": "#/entities/CallSignal" },
       "description": "Single well-known pointer document ('latest') for legacy incoming call ring signaling."
     },
+    "/profile_overrides/{profileId}": {
+      "schema": { "$ref": "#/entities/ProfileOverride" },
+      "description": "Custom avatar photo and call-frame video metadata per profile ID."
+    },
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceProfile" },
       "description": "Per-phone device profiles and bidirectional call state indexed by unique deviceId."
+    },
+    "/devices/{deviceId}/ads/{adId}": {
+      "schema": { "$ref": "#/entities/DeviceAd" },
+      "description": "Targeted image, video, or HTML page ads pushed to a registered device."
     },
     "/devices/{deviceId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/DeviceMessage" },

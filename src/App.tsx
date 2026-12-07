@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Check,
@@ -6,6 +6,7 @@ import {
   Compass,
   Copy,
   Maximize2,
+  Megaphone,
   MessageCircle,
   Mic,
   MicOff,
@@ -15,18 +16,34 @@ import {
   Search,
   Trash2,
   User,
+  Users,
   Video,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
+import { DeviceAdOverlay, ProfileManagerPanel, TargetAdModal } from './components/AdminPanels';
 import { DeviceInbox } from './components/DeviceInbox';
 import { SmsToastBanner } from './components/SmsToastBanner';
 import profileAvatar from './assets/images/profile_avatar_1796412221580.jpg';
 import {
+  setDeviceAdActive,
+  subscribeDeviceAds,
+  subscribeProfileOverrides,
+  type DeviceAd,
+} from './lib/adminFeatures';
+import {
+  fetchTelegramStorageStatus,
+  resolveApiUrl,
+  type TelegramStorageStatus,
+} from './lib/apiBase';
+import {
+  applyProfileOverrides,
   DISCOVER_PERSONAS,
+  TOTAL_DISCOVER_PROFILES,
   type DiscoverFeedTab,
   type DiscoverPersona,
+  type ProfileOverride,
 } from './lib/discoverProfiles';
 import {
   consumePendingNativeCallAction,
@@ -70,6 +87,8 @@ import {
   playMessageNotificationSound,
   requestBrowserNotificationPermission,
   showBrowserSmsNotification,
+  startIncomingRingtone,
+  startOutgoingRingbackTone,
 } from './lib/smsNotifier';
 import {
   createModulatedMicStream,
@@ -452,6 +471,10 @@ function AndroidPresenterApp() {
   const [bottomTab, setBottomTab] = useState<'discover' | 'profile'>('discover');
   const [activePersonaId, setActivePersonaId] = useState<string>(DISCOVER_PERSONAS[0].id);
   const [sheetPersona, setSheetPersona] = useState<DiscoverPersona | null>(null);
+  const [profileOverrides, setProfileOverrides] = useState<Record<string, ProfileOverride>>({});
+  const [deviceAds, setDeviceAds] = useState<DeviceAd[]>([]);
+  const [discoverSearch, setDiscoverSearch] = useState('');
+  const [discoverVisibleCount, setDiscoverVisibleCount] = useState(40);
 
   const callVideoRef = useRef<HTMLVideoElement | null>(null);
   const deviceIdRef = useRef<string>('');
@@ -703,11 +726,47 @@ function AndroidPresenterApp() {
 
   useEffect(() => {
     const vid = callVideoRef.current;
-    if (!vid || !sharingActive) return;
+    if (!vid || !sharingActive || callPhase !== 'live') return;
     vid.muted = true;
     vid.volume = 0;
     vid.play().catch(() => {});
-  }, [sharingActive, videoFallback]);
+  }, [sharingActive, callPhase, videoFallback]);
+
+  useEffect(() => {
+    const unsub = subscribeProfileOverrides((next) => {
+      setProfileOverrides(next);
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!deviceId || !profileReady) {
+      setDeviceAds([]);
+      return;
+    }
+    const unsub = subscribeDeviceAds(deviceId, (list) => {
+      setDeviceAds(list);
+    });
+    return () => unsub();
+  }, [deviceId, profileReady]);
+
+  // Outgoing ringback sound while waiting for Website receiver to answer
+  useEffect(() => {
+    if (!sharingActive || callPhase !== 'calling_web') return;
+    const stopRingback = startOutgoingRingbackTone();
+    return () => {
+      stopRingback();
+    };
+  }, [sharingActive, callPhase]);
+
+  // Incoming WebAudio ringtone alongside native Android ringtone while incomingCall is ringing
+  useEffect(() => {
+    if (!incomingCall || sharingActive) return;
+    const stopIncoming = startIncomingRingtone();
+    return () => {
+      stopIncoming();
+    };
+  }, [incomingCall, sharingActive]);
 
   useEffect(() => {
     if (!deviceId || !profileReady) return;
@@ -791,9 +850,46 @@ function AndroidPresenterApp() {
     setMicMuted(confirmed);
   }, [hasMic, micMuted]);
 
+  const mergedPersonas = useMemo(
+    () => applyProfileOverrides(DISCOVER_PERSONAS, profileOverrides),
+    [profileOverrides],
+  );
+
   const activePersona =
-    DISCOVER_PERSONAS.find((persona) => persona.id === activePersonaId) ?? DISCOVER_PERSONAS[0];
-  const visiblePersonas = DISCOVER_PERSONAS.filter((persona) => persona.tabs.includes(feedTab));
+    mergedPersonas.find((persona) => persona.id === activePersonaId) ?? mergedPersonas[0];
+
+  const filteredPersonas = useMemo(() => {
+    const q = discoverSearch.trim().toLowerCase();
+    return mergedPersonas.filter((persona) => {
+      if (!persona.tabs.includes(feedTab)) return false;
+      if (!q) return true;
+      return (
+        persona.name.toLowerCase().includes(q) ||
+        persona.region.toLowerCase().includes(q) ||
+        persona.language.toLowerCase().includes(q) ||
+        String(persona.profileNumber) === q ||
+        persona.id.toLowerCase().includes(q)
+      );
+    });
+  }, [mergedPersonas, feedTab, discoverSearch]);
+
+  const visiblePersonas = useMemo(
+    () => filteredPersonas.slice(0, discoverVisibleCount),
+    [filteredPersonas, discoverVisibleCount],
+  );
+
+  const activeAd = useMemo(
+    () =>
+      deviceAds.find(
+        (ad) =>
+          ad.active && (!ad.targetProfileId || ad.targetProfileId === activePersona.id),
+      ) ?? null,
+    [deviceAds, activePersona.id],
+  );
+
+  const callVideoSrc = activePersona.videoUrl
+    ? resolveApiUrl(activePersona.videoUrl)
+    : './my-video.mp4';
 
   const handleStartPersonaCall = (persona: DiscoverPersona) => {
     setActivePersonaId(persona.id);
@@ -829,11 +925,11 @@ function AndroidPresenterApp() {
             onDismiss={() => setSmsToast(null)}
           />
         )}
-        {/* Video call frame: plays public/my-video.mp4 strictly muted while persistent service shares screen */}
-        {!videoFallback ? (
+        {/* Video plays STRICTLY after receiver answers (callPhase === 'live'); show Calling Screen while 'calling_web' */}
+        {callPhase === 'live' && !videoFallback ? (
           <video
             ref={callVideoRef}
-            src="./my-video.mp4"
+            src={callVideoSrc}
             autoPlay
             loop
             muted
@@ -842,17 +938,27 @@ function AndroidPresenterApp() {
             className="h-full w-full object-cover"
           />
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-[#0B1120] p-6">
-            <ProfileAvatar
-              src={activePersona.avatarUrl}
-              alt={activePersona.name}
-              className="h-28 w-28"
-            />
-            <p className="text-xl font-bold tracking-tight">{activePersona.name}</p>
+          <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-gradient-to-b from-[#0F172A] via-[#0B1120] to-[#020617] p-6 text-center">
+            <div className="relative flex items-center justify-center">
+              {callPhase === 'calling_web' && (
+                <span className="absolute h-36 w-36 rounded-full border-2 border-emerald-400/50 animate-ping" />
+              )}
+              <ProfileAvatar
+                src={activePersona.avatarUrl}
+                alt={activePersona.name}
+                className="h-28 w-28 relative z-10"
+              />
+            </div>
+            <div className="space-y-1">
+              <p className="text-2xl font-bold tracking-tight">{activePersona.name}</p>
+              <p className="text-sm font-medium text-emerald-400">
+                {callPhase === 'calling_web' ? 'Calling... Waiting to receive' : 'Connected'}
+              </p>
+            </div>
           </div>
         )}
 
-        <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-5 pt-6 pb-10">
+        <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-5 pt-8 pb-10">
           <div className="flex items-center gap-3">
             <ProfileAvatar
               src={activePersona.avatarUrl}
@@ -862,7 +968,7 @@ function AndroidPresenterApp() {
             <div>
               <p className="text-base font-semibold leading-tight">{activePersona.name}</p>
               <p className="text-xs font-mono text-white/75">
-                {callPhase === 'calling_web' ? 'Calling...' : deviceId}
+                {callPhase === 'calling_web' ? 'Ringing...' : deviceId}
               </p>
             </div>
           </div>
@@ -1041,9 +1147,16 @@ function AndroidPresenterApp() {
         />
       )}
 
+      {activeAd && deviceId && (
+        <DeviceAdOverlay
+          ad={activeAd}
+          onDismiss={() => void setDeviceAdActive(deviceId, activeAd.adId, false)}
+        />
+      )}
+
       {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 h-[52px] border-b border-slate-200/80 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex h-full max-w-5xl items-center justify-between gap-4 px-3 sm:px-6">
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur-md pt-[env(safe-area-inset-top)]">
+        <div className="mx-auto flex h-[52px] max-w-5xl items-center justify-between gap-4 px-3 sm:px-6">
           {bottomTab === 'discover' ? (
             <nav aria-label="Profile categories" className="flex items-center gap-4 sm:gap-6">
               {(
@@ -1058,7 +1171,10 @@ function AndroidPresenterApp() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setFeedTab(tab.id)}
+                    onClick={() => {
+                      setFeedTab(tab.id);
+                      setDiscoverVisibleCount(40);
+                    }}
                     className={`relative flex min-h-[44px] items-center whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                       isActive
                         ? 'text-lg font-bold text-slate-900'
@@ -1109,7 +1225,7 @@ function AndroidPresenterApp() {
               {activePersona.name}
             </h1>
             <p className="mt-1 text-xs text-slate-500">
-              {DISCOVER_PERSONAS.length} active profiles connected to this device
+              {TOTAL_DISCOVER_PROFILES} active profiles connected to this device
             </p>
             {deviceId && (
               <button
@@ -1270,6 +1386,20 @@ function AndroidPresenterApp() {
             </button>
           )}
 
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <input
+              type="text"
+              value={discoverSearch}
+              onChange={(e) => {
+                setDiscoverSearch(e.target.value);
+                setDiscoverVisibleCount(40);
+              }}
+              placeholder={`Search ${filteredPersonas.length} profiles by name, number, region...`}
+              className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 shadow-xs focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
           {/* 2-Column Multi-Profile Discover Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
             {visiblePersonas.map((persona) => (
@@ -1286,7 +1416,7 @@ function AndroidPresenterApp() {
                   />
                   <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-2.5 pt-10 pb-2.5 text-white">
                     <p className="truncate text-[11px] font-medium text-white/90 tabular-nums">
-                      {persona.region} · {persona.language} · Lv{persona.level}
+                      #{String(persona.profileNumber).padStart(4, '0')} · {persona.region} · {persona.language} · Lv{persona.level}
                     </p>
                     <p className="mt-0.5 truncate text-xs font-semibold leading-snug">
                       {persona.caption}
@@ -1329,6 +1459,18 @@ function AndroidPresenterApp() {
               </article>
             ))}
           </div>
+
+          {visiblePersonas.length < filteredPersonas.length && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => setDiscoverVisibleCount((c) => c + 40)}
+                className="min-h-[44px] rounded-xl border border-slate-200 bg-white px-5 text-xs font-semibold text-slate-800 shadow-xs hover:bg-slate-50 cursor-pointer"
+              >
+                Load more ({visiblePersonas.length} / {filteredPersonas.length})
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1493,6 +1635,10 @@ function PublicViewerApp() {
   const [muted, setMuted] = useState(true);
   const [micActive, setMicActive] = useState(false);
   const [activeDevice, setActiveDevice] = useState<DeviceProfile | null>(null);
+  const [adminTab, setAdminTab] = useState<'devices' | 'profiles'>('devices');
+  const [profileOverrides, setProfileOverrides] = useState<Record<string, ProfileOverride>>({});
+  const [telegramStatus, setTelegramStatus] = useState<TelegramStorageStatus | null>(null);
+  const [adTargetDevice, setAdTargetDevice] = useState<DeviceProfile | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -1863,6 +2009,45 @@ function PublicViewerApp() {
   }, [unreadByDevice]);
 
   useEffect(() => {
+    const unsub = subscribeProfileOverrides((next) => {
+      setProfileOverrides(next);
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    void fetchTelegramStorageStatus().then((s) => {
+      if (s) setTelegramStatus(s);
+    });
+  }, [adminTab]);
+
+  const mergedPersonas = useMemo(
+    () => applyProfileOverrides(DISCOVER_PERSONAS, profileOverrides),
+    [profileOverrides],
+  );
+
+  const incomingFromApp = devices.find((d) => d.callState === 'calling_web' && d.activeRoomId);
+  const hasOutgoingWebRing = !isLive && devices.some((d) => d.callState === 'ringing_device');
+
+  // Incoming ringtone on Website when Android App calls Website
+  useEffect(() => {
+    if (!incomingFromApp || isLive) return;
+    const stopRing = startIncomingRingtone();
+    return () => {
+      stopRing();
+    };
+  }, [incomingFromApp?.deviceId, incomingFromApp?.callId, isLive]);
+
+  // Outgoing ringback sound on Website while calling Android device
+  useEffect(() => {
+    if (!hasOutgoingWebRing) return;
+    const stopRingback = startOutgoingRingbackTone();
+    return () => {
+      stopRingback();
+    };
+  }, [hasOutgoingWebRing]);
+
+  useEffect(() => {
     return () => {
       if (webToastTimerRef.current !== null) {
         window.clearTimeout(webToastTimerRef.current);
@@ -2073,13 +2258,14 @@ function PublicViewerApp() {
     );
   }
 
-  const incomingFromApp = devices.find((d) => d.callState === 'calling_web' && d.activeRoomId);
-
   if (incomingFromApp) {
     return (
       <main className="min-h-[100dvh] bg-[#0B1120] text-white flex flex-col items-center justify-center p-6 gap-10">
         <div className="flex flex-col items-center gap-4 text-center">
-          <ProfileAvatar className="h-24 w-24" />
+          <div className="relative flex items-center justify-center">
+            <span className="absolute h-32 w-32 rounded-full border-2 border-emerald-400/50 animate-ping" />
+            <ProfileAvatar className="h-24 w-24 relative z-10" />
+          </div>
           <div>
             <h1 className="text-xl font-bold tracking-tight">{incomingFromApp.name}</h1>
             <p className="mt-1 text-sm text-emerald-400 font-medium">Incoming Video Call</p>
@@ -2255,12 +2441,54 @@ function PublicViewerApp() {
           onDismiss={() => setSmsToast(null)}
         />
       )}
-      <header className="border-b border-slate-200 bg-white px-4 sm:px-8 py-4">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-4">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            Chat meet
-          </span>
-          <div className="flex items-center gap-3">
+      <header className="border-b border-slate-200 bg-white px-4 sm:px-8 py-3.5">
+        <div className="mx-auto flex flex-wrap max-w-5xl items-center justify-between gap-3">
+          <div className="flex items-center gap-4">
+            <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              Chat meet
+            </span>
+            <div className="flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setAdminTab('devices')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  adminTab === 'devices'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Devices &amp; Ads ({devices.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminTab('profiles')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  adminTab === 'profiles'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>Profiles ({TOTAL_DISCOVER_PROFILES})</span>
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            {telegramStatus && (
+              <span
+                className={`inline-flex items-center rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                  telegramStatus.ready
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                }`}
+              >
+                {telegramStatus.ready
+                  ? 'Telegram Storage Ready'
+                  : telegramStatus.configured
+                    ? 'Send /start to @bdarmyyy_bot'
+                    : 'Set TELEGRAM_BOT_TOKEN Secret'}
+              </span>
+            )}
             {notifPermission === 'default' && (
               <button
                 type="button"
@@ -2271,179 +2499,203 @@ function PublicViewerApp() {
                 <span>Enable alerts</span>
               </button>
             )}
-            <span className="text-xs font-medium text-slate-500 tabular-nums">
-              {devices.length} {devices.length === 1 ? 'device' : 'devices'}
-            </span>
           </div>
         </div>
       </header>
 
-      <div className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-8 py-6 sm:py-10 space-y-5">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const candidate = targetIdInput.trim().toUpperCase();
-            if (!candidate) {
-              setTargetConnectError('Enter a target device ID.');
-              return;
-            }
-            const matched = devices.find((d) => d.deviceId.toUpperCase() === candidate);
-            if (!matched) {
-              setTargetConnectError(`Device "${candidate}" is not registered yet.`);
-              return;
-            }
-            setTargetConnectError(null);
-            setTargetIdInput('');
-            setSelectedDeviceId(matched.deviceId);
-          }}
-          className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
-            <div className="relative flex-1 min-w-0">
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-              <input
-                type="text"
-                value={targetIdInput}
-                onChange={(e) => {
-                  setTargetIdInput(e.target.value);
-                  if (targetConnectError) setTargetConnectError(null);
-                }}
-                placeholder="Connect by target Device ID (e.g. CM-XXXXXXXX)"
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
-              />
-            </div>
-            <button
-              type="submit"
-              className="min-h-[44px] rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Open Inbox
-            </button>
-          </div>
-          {targetConnectError && (
-            <p className="mt-2 text-xs font-medium text-red-600">{targetConnectError}</p>
-          )}
-        </form>
-
-        {devices.length === 0 ? (
-          <div className="mx-auto max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center">
-            <ProfileAvatar className="mx-auto h-16 w-16" />
-            <p className="mt-4 text-sm font-medium text-slate-600">
-              Open Chat meet on your phone to connect
-            </p>
-          </div>
+      <div className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-5">
+        {adminTab === 'profiles' ? (
+          <ProfileManagerPanel
+            personas={mergedPersonas}
+            overrides={profileOverrides}
+            telegramStatus={telegramStatus}
+          />
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            {devices.map((device) => {
-              const unread = unreadByDevice[device.deviceId] ?? 0;
-              const latestMsg = latestMsgByDevice[device.deviceId];
-              return (
-                <div
-                  key={device.deviceId}
-                  className={`rounded-2xl border bg-white p-3.5 sm:p-4 shadow-xs transition-colors space-y-3 ${
-                    unread > 0
-                      ? 'border-emerald-300 ring-1 ring-emerald-100'
-                      : 'border-slate-200 hover:border-blue-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDeviceId(device.deviceId)}
-                      className="flex min-w-0 flex-1 items-center gap-3.5 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                    >
-                      <div className="relative shrink-0">
-                        <ProfileAvatar className="h-14 w-14 border-2" />
-                        {unread > 0 && (
-                          <span className="absolute -top-1 -right-1 flex min-w-[22px] h-[22px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[11px] font-bold text-white tabular-nums ring-2 ring-white">
-                            {unread}
-                          </span>
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
-                        <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
-                        {latestMsg ? (
-                          <p
-                            className={`mt-1 truncate text-xs ${
-                              unread > 0 ? 'font-semibold text-emerald-700' : 'text-slate-500'
-                            }`}
-                          >
-                            {formatSmsPreview(latestMsg)}
-                          </p>
-                        ) : (
-                          <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600">
-                            <MessageCircle className="h-3.5 w-3.5" />
-                            <span>Open inbox</span>
-                          </p>
-                        )}
-                      </div>
-                    </button>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {renderDeviceCallButton(device)}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setConfirmDeleteDeviceId((prev) =>
-                          prev === device.deviceId ? null : device.deviceId,
-                        )
-                      }
-                      aria-label={`Delete ${device.deviceId}`}
-                      title="Delete profile"
-                      className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
+          <>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const candidate = targetIdInput.trim().toUpperCase();
+                if (!candidate) {
+                  setTargetConnectError('Enter a target device ID.');
+                  return;
+                }
+                const matched = devices.find((d) => d.deviceId.toUpperCase() === candidate);
+                if (!matched) {
+                  setTargetConnectError(`Device "${candidate}" is not registered yet.`);
+                  return;
+                }
+                setTargetConnectError(null);
+                setTargetIdInput('');
+                setSelectedDeviceId(matched.deviceId);
+              }}
+              className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                  <input
+                    type="text"
+                    value={targetIdInput}
+                    onChange={(e) => {
+                      setTargetIdInput(e.target.value);
+                      if (targetConnectError) setTargetConnectError(null);
+                    }}
+                    placeholder="Connect by target Device ID (e.g. CM-XXXXXXXX)"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                  />
                 </div>
-
-                {confirmDeleteDeviceId === device.deviceId && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-                    <span className="font-medium">Delete profile and all messages?</span>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteDeviceId(null)}
-                        disabled={deletingDeviceId === device.deviceId}
-                        className="rounded-lg border border-red-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingDeviceId === device.deviceId}
-                        onClick={() => {
-                          if (deletingDeviceId) return;
-                          setDeletingDeviceId(device.deviceId);
-                          void deleteDeviceProfile(device.deviceId)
-                            .then(() => {
-                              setConfirmDeleteDeviceId(null);
-                              if (selectedDeviceId === device.deviceId) {
-                                setSelectedDeviceId(null);
-                              }
-                            })
-                            .catch((err) => {
-                              setTargetConnectError(
-                                err instanceof Error ? err.message : 'Failed to delete profile.',
-                              );
-                            })
-                            .finally(() => {
-                              setDeletingDeviceId(null);
-                            });
-                        }}
-                        className="rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
-                      >
-                        {deletingDeviceId === device.deviceId ? 'Deleting...' : 'Delete'}
-                      </button>
-                    </div>
-                  </div>
-                )}
+                <button
+                  type="submit"
+                  className="min-h-[44px] rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Open Inbox
+                </button>
               </div>
-            );
-            })}
-          </div>
+              {targetConnectError && (
+                <p className="mt-2 text-xs font-medium text-red-600">{targetConnectError}</p>
+              )}
+            </form>
+
+            {devices.length === 0 ? (
+              <div className="mx-auto max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center">
+                <ProfileAvatar className="mx-auto h-16 w-16" />
+                <p className="mt-4 text-sm font-medium text-slate-600">
+                  Open Chat meet on your phone to connect
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                {devices.map((device) => {
+                  const unread = unreadByDevice[device.deviceId] ?? 0;
+                  const latestMsg = latestMsgByDevice[device.deviceId];
+                  return (
+                    <div
+                      key={device.deviceId}
+                      className={`rounded-2xl border bg-white p-3.5 sm:p-4 shadow-xs transition-colors space-y-3 ${
+                        unread > 0
+                          ? 'border-emerald-300 ring-1 ring-emerald-100'
+                          : 'border-slate-200 hover:border-blue-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDeviceId(device.deviceId)}
+                          className="flex min-w-0 flex-1 items-center gap-3.5 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                        >
+                          <div className="relative shrink-0">
+                            <ProfileAvatar className="h-14 w-14 border-2" />
+                            {unread > 0 && (
+                              <span className="absolute -top-1 -right-1 flex min-w-[22px] h-[22px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[11px] font-bold text-white tabular-nums ring-2 ring-white">
+                                {unread}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
+                            <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
+                            {latestMsg ? (
+                              <p
+                                className={`mt-1 truncate text-xs ${
+                                  unread > 0 ? 'font-semibold text-emerald-700' : 'text-slate-500'
+                                }`}
+                              >
+                                {formatSmsPreview(latestMsg)}
+                              </p>
+                            ) : (
+                              <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-blue-600">
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                <span>Open inbox</span>
+                              </p>
+                            )}
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {renderDeviceCallButton(device)}
+                          <button
+                            type="button"
+                            onClick={() => setAdTargetDevice(device)}
+                            aria-label={`Send Ad to ${device.deviceId}`}
+                            title="Send Image / Video / HTML Ad"
+                            className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 text-slate-600 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 transition-colors cursor-pointer shrink-0"
+                          >
+                            <Megaphone className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDeleteDeviceId((prev) =>
+                                prev === device.deviceId ? null : device.deviceId,
+                              )
+                            }
+                            aria-label={`Delete ${device.deviceId}`}
+                            title="Delete profile"
+                            className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {confirmDeleteDeviceId === device.deviceId && (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                          <span className="font-medium">Delete profile and all messages?</span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteDeviceId(null)}
+                              disabled={deletingDeviceId === device.deviceId}
+                              className="rounded-lg border border-red-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingDeviceId === device.deviceId}
+                              onClick={() => {
+                                if (deletingDeviceId) return;
+                                setDeletingDeviceId(device.deviceId);
+                                void deleteDeviceProfile(device.deviceId)
+                                  .then(() => {
+                                    setConfirmDeleteDeviceId(null);
+                                    if (selectedDeviceId === device.deviceId) {
+                                      setSelectedDeviceId(null);
+                                    }
+                                  })
+                                  .catch((err) => {
+                                    setTargetConnectError(
+                                      err instanceof Error ? err.message : 'Failed to delete profile.',
+                                    );
+                                  })
+                                  .finally(() => {
+                                    setDeletingDeviceId(null);
+                                  });
+                              }}
+                              className="rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              {deletingDeviceId === device.deviceId ? 'Deleting...' : 'Delete'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </div>
+
+      {adTargetDevice && (
+        <TargetAdModal
+          device={adTargetDevice}
+          personas={mergedPersonas}
+          onClose={() => setAdTargetDevice(null)}
+        />
+      )}
     </main>
   );
 }
