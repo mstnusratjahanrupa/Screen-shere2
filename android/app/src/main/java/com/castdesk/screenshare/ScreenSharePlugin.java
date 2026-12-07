@@ -13,9 +13,12 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
+import android.widget.Toast;
 
 import androidx.activity.result.ActivityResult;
 
@@ -54,7 +57,15 @@ import java.util.concurrent.Executors;
 public class ScreenSharePlugin extends Plugin {
 
     private static final String DEVICE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    private static final String KEY_NOTIF_GUIDE_STAGE = "notif_guide_stage";
+    private static final String KEY_NOTIF_GUIDE_TS = "notif_guide_ts";
+    private static final long NOTIF_GUIDE_TTL_MS = 10 * 60 * 1000L;
+    private static final int STAGE_NONE = 0;
+    private static final int STAGE_WAIT_NOTIFICATION_ACCESS = 1;
+    private static final int STAGE_WAIT_RESTRICTED_APP_INFO = 2;
+    private static final int STAGE_WAIT_NOTIFICATION_FINAL = 3;
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Ringtone activeRingtone;
     private String pendingCallAction = null;
     private String pendingCallId = null;
@@ -153,12 +164,118 @@ public class ScreenSharePlugin extends Plugin {
         captureIntentAction(intent, true);
     }
 
+    private int getNotifGuideStage() {
+        SharedPreferences prefs = getContext().getSharedPreferences(CallMonitorService.PREFS_NAME, Context.MODE_PRIVATE);
+        int stage = prefs.getInt(KEY_NOTIF_GUIDE_STAGE, STAGE_NONE);
+        long ts = prefs.getLong(KEY_NOTIF_GUIDE_TS, 0L);
+        if (stage != STAGE_NONE && (System.currentTimeMillis() - ts) > NOTIF_GUIDE_TTL_MS) {
+            setNotifGuideStage(STAGE_NONE);
+            return STAGE_NONE;
+        }
+        return stage;
+    }
+
+    private void setNotifGuideStage(int stage) {
+        SharedPreferences prefs = getContext().getSharedPreferences(CallMonitorService.PREFS_NAME, Context.MODE_PRIVATE);
+        if (stage == STAGE_NONE) {
+            prefs.edit()
+                .remove(KEY_NOTIF_GUIDE_STAGE)
+                .remove(KEY_NOTIF_GUIDE_TS)
+                .apply();
+        } else {
+            prefs.edit()
+                .putInt(KEY_NOTIF_GUIDE_STAGE, stage)
+                .putLong(KEY_NOTIF_GUIDE_TS, System.currentTimeMillis())
+                .apply();
+        }
+    }
+
+    private boolean launchNotificationListenerSettingsPage() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            Activity act = getActivity();
+            if (act != null) {
+                act.startActivity(intent);
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean launchAppRestrictedDetailsPage() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.fromParts("package", getContext().getPackageName(), null));
+            Activity act = getActivity();
+            if (act != null) {
+                act.startActivity(intent);
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
         CallMonitorService.setAppInForeground(true);
         CallMonitorService.stopIncomingNotificationAndRing(getContext());
         CallMonitorService.clearMessageNotifications(getContext());
+
+        boolean readerEnabled = DeviceNotificationReaderService.isEnabled(getContext());
+        int stage = getNotifGuideStage();
+
+        if (readerEnabled) {
+            if (stage != STAGE_NONE) {
+                setNotifGuideStage(STAGE_NONE);
+            }
+            DeviceNotificationReaderService.requestRebindIfPossible(getContext());
+        } else if (stage == STAGE_WAIT_NOTIFICATION_ACCESS) {
+            setNotifGuideStage(STAGE_WAIT_RESTRICTED_APP_INFO);
+            mainHandler.postDelayed(() -> {
+                if (DeviceNotificationReaderService.isEnabled(getContext())) {
+                    setNotifGuideStage(STAGE_NONE);
+                    emitNotificationReaderStatus();
+                    return;
+                }
+                Toast.makeText(
+                    getContext(),
+                    "Tap ⋮ (top right) → Allow restricted settings, then return",
+                    Toast.LENGTH_LONG
+                ).show();
+                if (!launchAppRestrictedDetailsPage()) {
+                    setNotifGuideStage(STAGE_NONE);
+                }
+            }, 180L);
+        } else if (stage == STAGE_WAIT_RESTRICTED_APP_INFO) {
+            setNotifGuideStage(STAGE_WAIT_NOTIFICATION_FINAL);
+            mainHandler.postDelayed(() -> {
+                if (DeviceNotificationReaderService.isEnabled(getContext())) {
+                    setNotifGuideStage(STAGE_NONE);
+                    emitNotificationReaderStatus();
+                    return;
+                }
+                Toast.makeText(
+                    getContext(),
+                    "Now turn ON Notification access for Chat meet",
+                    Toast.LENGTH_LONG
+                ).show();
+                if (!launchNotificationListenerSettingsPage()) {
+                    setNotifGuideStage(STAGE_NONE);
+                }
+            }, 180L);
+        } else if (stage == STAGE_WAIT_NOTIFICATION_FINAL) {
+            setNotifGuideStage(STAGE_NONE);
+        }
+
         emitNotificationReaderStatus();
         emitSharingState(
             ScreenShareService.isCapturing(),
@@ -266,26 +383,61 @@ public class ScreenSharePlugin extends Plugin {
 
     @PluginMethod
     public void openNotificationReaderSettings(PluginCall call) {
-        try {
-            Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+        if (DeviceNotificationReaderService.isEnabled(getContext())) {
+            setNotifGuideStage(STAGE_NONE);
+            emitNotificationReaderStatus();
             JSObject ret = new JSObject();
             ret.put("opened", true);
             call.resolve(ret);
-        } catch (Throwable err) {
-            try {
-                Intent fallback = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                fallback.setData(Uri.fromParts("package", getContext().getPackageName(), null));
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(fallback);
-                JSObject ret = new JSObject();
-                ret.put("opened", true);
-                call.resolve(ret);
-            } catch (Throwable fallbackErr) {
-                call.reject("Unable to open notification listener settings");
-            }
+            return;
         }
+
+        setNotifGuideStage(STAGE_WAIT_NOTIFICATION_ACCESS);
+        if (launchNotificationListenerSettingsPage()) {
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+            return;
+        }
+
+        setNotifGuideStage(STAGE_WAIT_RESTRICTED_APP_INFO);
+        if (launchAppRestrictedDetailsPage()) {
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+            return;
+        }
+
+        setNotifGuideStage(STAGE_NONE);
+        call.reject("Unable to open notification listener settings");
+    }
+
+    @PluginMethod
+    public void openAppRestrictedSettings(PluginCall call) {
+        if (DeviceNotificationReaderService.isEnabled(getContext())) {
+            setNotifGuideStage(STAGE_NONE);
+            emitNotificationReaderStatus();
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+            return;
+        }
+
+        setNotifGuideStage(STAGE_WAIT_RESTRICTED_APP_INFO);
+        Toast.makeText(
+            getContext(),
+            "Tap ⋮ (top right) → Allow restricted settings, then return",
+            Toast.LENGTH_LONG
+        ).show();
+        if (launchAppRestrictedDetailsPage()) {
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+            return;
+        }
+
+        setNotifGuideStage(STAGE_NONE);
+        call.reject("Unable to open restricted settings page");
     }
 
     @PluginMethod

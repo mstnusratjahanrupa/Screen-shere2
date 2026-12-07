@@ -30,6 +30,7 @@ interface ScreenSharePlugin {
   ensureNotificationPermission(): Promise<{ granted: boolean }>;
   getNotificationReaderStatus(): Promise<NotificationReaderStatus>;
   openNotificationReaderSettings(): Promise<{ opened: boolean }>;
+  openAppRestrictedSettings(): Promise<{ opened: boolean }>;
   syncSeenMessageIds(options: { messageIds: string[] }): Promise<void>;
   startScreenShare(options?: {
     mode?: NativeCallPhase;
@@ -210,6 +211,16 @@ export async function openNotificationReaderSettings(): Promise<boolean> {
   if (!isNativeAndroidCapacitor()) return false;
   try {
     const res = await ScreenShare.openNotificationReaderSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
+export async function openAppRestrictedSettings(): Promise<boolean> {
+  if (!isNativeAndroidCapacitor()) return false;
+  try {
+    const res = await ScreenShare.openAppRestrictedSettings();
     return Boolean(res?.opened);
   } catch {
     return false;

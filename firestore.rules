@@ -110,7 +110,7 @@ service cloud.firestore {
 
     function isValidDeviceProfile(data, deviceId) {
       return data.keys().hasAll(['deviceId', 'name', 'scope', 'callState', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['deviceId', 'name', 'scope', 'callState', 'activeRoomId', 'callId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['deviceId', 'name', 'scope', 'callState', 'activeRoomId', 'callId', 'isOnline', 'lastSeenAt', 'createdAt', 'updatedAt'])
         && data.deviceId is string
         && data.deviceId == deviceId
         && isValidPeerId(data.deviceId)
@@ -123,6 +123,8 @@ service cloud.firestore {
         && data.callState in ['idle', 'calling_web', 'ringing_device', 'live', 'declined', 'cancelled']
         && (!('activeRoomId' in data) || (data.activeRoomId is string && data.activeRoomId.size() <= 6 && (data.activeRoomId == '' || isValidRoomId(data.activeRoomId))))
         && (!('callId' in data) || (data.callId is string && data.callId.size() <= 64 && (data.callId == '' || isValidPeerId(data.callId))))
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -319,13 +321,15 @@ service cloud.firestore {
       allow list: if resource.data.scope == 'chatmeet';
       allow create: if isValidPeerId(deviceId)
         && isValidDeviceProfile(incoming(), deviceId)
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (!('lastSeenAt' in incoming()) || incoming().lastSeenAt == request.time);
       allow update: if isValidPeerId(deviceId)
         && isValidDeviceProfile(incoming(), deviceId)
         && incoming().deviceId == existing().deviceId
         && incoming().scope == existing().scope
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'callState', 'activeRoomId', 'callId', 'updatedAt']);
+        && (!('lastSeenAt' in incoming().diff(existing()).affectedKeys()) || incoming().lastSeenAt == request.time)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'callState', 'activeRoomId', 'callId', 'isOnline', 'lastSeenAt', 'updatedAt']);
       allow delete: if isValidPeerId(deviceId);
 
       match /ads/{adId} {

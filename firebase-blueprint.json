@@ -223,6 +223,15 @@
           "pattern": "^$|^[a-zA-Z0-9_\\-]{8,64}$",
           "description": "Identifier for the active call attempt."
         },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Whether the device currently has active internet connectivity (Wi-Fi or mobile data)."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest online heartbeat from the device."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

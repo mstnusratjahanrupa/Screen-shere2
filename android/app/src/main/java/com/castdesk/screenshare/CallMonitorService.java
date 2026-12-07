@@ -12,6 +12,10 @@ import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -20,6 +24,7 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.Person;
@@ -67,6 +72,8 @@ public class CallMonitorService extends Service {
         "projects/gen-lang-client-0702169967/databases/ai-studio-remixcastdesk-45b49879-13af-473f-ae55-9ad89e50dc5a/documents";
     private static final String FIRESTORE_BASE_URL =
         "https://firestore.googleapis.com/v1/" + FIRESTORE_DOC_ROOT;
+    private static final String PRESENCE_SERVER_URL =
+        "https://ais-pre-k637phfnhndwhd3oo6wocg-50543716192.asia-southeast1.run.app/api/devices/presence";
     private static final String MONITOR_CHANNEL_ID = "chatmeet_call_monitor";
     private static final String INCOMING_CHANNEL_ID = "chatmeet_incoming_call_v3";
     private static final String MESSAGE_CHANNEL_ID = "chatmeet_messages_v2";
@@ -74,6 +81,7 @@ public class CallMonitorService extends Service {
     private static final int CALL_NOTIFICATION_ID = 2002;
     private static final int MESSAGE_NOTIFICATION_ID = 2003;
     private static final long POLL_INTERVAL_MS = 3000L;
+    private static final long FIRESTORE_PRESENCE_INTERVAL_MS = 50_000L;
     private static final long MAX_RING_DURATION_MS = 45000L;
 
     private static final Object RING_LOCK = new Object();
@@ -86,6 +94,9 @@ public class CallMonitorService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean running = false;
     private int pollTickCount = 0;
+    private volatile long lastFirestorePresenceMs = 0L;
+    private ConnectivityManager connectivityManager = null;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
 
     public static void setAppInForeground(boolean foreground) {
         appInForeground = foreground;
@@ -290,6 +301,153 @@ public class CallMonitorService extends Service {
         }
     }
 
+    public static void updateDevicePresenceInFirestore(String deviceId, boolean isOnline) {
+        if (deviceId == null || deviceId.isEmpty()) return;
+        HttpURLConnection conn = null;
+        try {
+            String endpoint = FIRESTORE_BASE_URL + ":commit";
+            URL url = new URL(endpoint);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(4500);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+
+            JSONObject fields = new JSONObject();
+            fields.put("isOnline", new JSONObject().put("booleanValue", isOnline));
+
+            JSONObject docObj = new JSONObject();
+            docObj.put("name", FIRESTORE_DOC_ROOT + "/devices/" + deviceId);
+            docObj.put("fields", fields);
+
+            JSONObject updateMask = new JSONObject();
+            updateMask.put("fieldPaths", new JSONArray(Arrays.asList("isOnline")));
+
+            JSONObject lastSeenTransform = new JSONObject();
+            lastSeenTransform.put("fieldPath", "lastSeenAt");
+            lastSeenTransform.put("setToServerValue", "REQUEST_TIME");
+
+            JSONObject updatedTransform = new JSONObject();
+            updatedTransform.put("fieldPath", "updatedAt");
+            updatedTransform.put("setToServerValue", "REQUEST_TIME");
+
+            JSONArray transforms = new JSONArray();
+            transforms.put(lastSeenTransform);
+            transforms.put(updatedTransform);
+
+            JSONObject write = new JSONObject();
+            write.put("update", docObj);
+            write.put("updateMask", updateMask);
+            write.put("updateTransforms", transforms);
+            write.put("currentDocument", new JSONObject().put("exists", true));
+
+            JSONObject root = new JSONObject();
+            root.put("writes", new JSONArray().put(write));
+
+            byte[] body = root.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+            }
+            conn.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static void postServerPresence(String deviceId, boolean isOnline) {
+        if (deviceId == null || deviceId.isEmpty()) return;
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(PRESENCE_SERVER_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+
+            JSONObject payload = new JSONObject();
+            payload.put("deviceId", deviceId);
+            payload.put("online", isOnline);
+
+            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+            }
+            conn.getResponseCode();
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean isNetworkConnected() {
+        try {
+            ConnectivityManager cm = connectivityManager != null
+                ? connectivityManager
+                : (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps == null) return false;
+                return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+            }
+            NetworkInfo info = cm.getActiveNetworkInfo();
+            return info != null && info.isConnected();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private void registerNetworkMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || networkCallback != null) return;
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(@NonNull Network network) {
+                    if (!running) return;
+                    executor.execute(() -> sendPresenceHeartbeat(true));
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    if (!isNetworkConnected()) {
+                        lastFirestorePresenceMs = 0L;
+                    }
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void sendPresenceHeartbeat(boolean forceFirestore) {
+        if (!isNetworkConnected()) return;
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String deviceId = prefs.getString(KEY_DEVICE_ID, null);
+        if (deviceId == null || deviceId.isEmpty()) return;
+
+        postServerPresence(deviceId, true);
+
+        long now = System.currentTimeMillis();
+        if (forceFirestore || (now - lastFirestorePresenceMs >= FIRESTORE_PRESENCE_INTERVAL_MS)) {
+            updateDevicePresenceInFirestore(deviceId, true);
+            lastFirestorePresenceMs = now;
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createChannels();
@@ -325,6 +483,8 @@ public class CallMonitorService extends Service {
 
         if (!running) {
             running = true;
+            registerNetworkMonitor();
+            executor.execute(() -> sendPresenceHeartbeat(true));
             scheduleNextPoll(350L);
         }
 
@@ -337,9 +497,16 @@ public class CallMonitorService extends Service {
             if (!running) return;
             executor.execute(() -> {
                 pollTickCount++;
-                pollDeviceCallState();
-                if (!appInForeground && (pollTickCount % 2 == 0)) {
-                    pollIncomingMessages();
+                if (isNetworkConnected()) {
+                    if (pollTickCount == 1 || pollTickCount % 5 == 0) {
+                        sendPresenceHeartbeat(false);
+                    }
+                    pollDeviceCallState();
+                    if (!appInForeground && (pollTickCount % 2 == 0)) {
+                        pollIncomingMessages();
+                    }
+                } else {
+                    lastFirestorePresenceMs = 0L;
                 }
                 scheduleNextPoll(POLL_INTERVAL_MS);
             });
@@ -737,6 +904,13 @@ public class CallMonitorService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Throwable ignored) {
+            }
+            networkCallback = null;
+        }
         stopIncomingNotificationAndRing(this);
         executor.shutdownNow();
         super.onDestroy();

@@ -12292,6 +12292,19 @@ var Copy = createLucideIcon("copy", [["rect", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Crown = createLucideIcon("crown", [["path", {
+	d: "M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z",
+	key: "1vdc57"
+}], ["path", {
+	d: "M5 21h14",
+	key: "11awu3"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Download = createLucideIcon("download", [
 	["path", {
 		d: "M12 15V3",
@@ -12628,6 +12641,36 @@ var Phone = createLucideIcon("phone", [["path", {
 	d: "M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384",
 	key: "9njp5v"
 }]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Radio = createLucideIcon("radio", [
+	["path", {
+		d: "M16.247 7.761a6 6 0 0 1 0 8.478",
+		key: "1fwjs5"
+	}],
+	["path", {
+		d: "M19.075 4.933a10 10 0 0 1 0 14.134",
+		key: "ehdyv1"
+	}],
+	["path", {
+		d: "M4.925 19.067a10 10 0 0 1 0-14.134",
+		key: "1q22gi"
+	}],
+	["path", {
+		d: "M7.753 16.239a6 6 0 0 1 0-8.478",
+		key: "r2q7qm"
+	}],
+	["circle", {
+		cx: "12",
+		cy: "12",
+		r: "2",
+		key: "1c9p78"
+	}]
+]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -43046,6 +43089,15 @@ async function openNotificationReaderSettings() {
 		return false;
 	}
 }
+async function openAppRestrictedSettings() {
+	if (!isNativeAndroidCapacitor()) return false;
+	try {
+		const res = await ScreenShare.openAppRestrictedSettings();
+		return Boolean(res?.opened);
+	} catch {
+		return false;
+	}
+}
 async function subscribeNotificationReaderStatus(onChanged) {
 	if (!isNativeAndroidCapacitor()) return async () => {};
 	const handle = await ScreenShare.addListener("notificationReaderStatusChanged", onChanged);
@@ -43132,6 +43184,11 @@ function resolveApiUrl(path, baseOverride) {
 	if (/^https?:\/\//i.test(path)) return path;
 	const normalized = path.startsWith("/") ? path : `/${path}`;
 	return `${baseOverride !== void 0 ? baseOverride : getApiBaseUrl()}${normalized}`;
+}
+function getWebSocketUrl() {
+	const base = getApiBaseUrl();
+	if (base) return `${base.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://")}/api/ws`;
+	return `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/api/ws`;
 }
 function getFallbackBackendCandidates() {
 	const primary = getApiBaseUrl();
@@ -50372,7 +50429,7 @@ async function compressImageToCompactDataUri(file, maxDim = 420, maxChars = MAX_
 	}
 }
 function subscribeProfileOverrides(onUpdate, onError) {
-	return onSnapshot(query(collection(db, "profile_overrides"), where("scope", "==", "chatmeet"), limit(500)), (snap) => {
+	return onSnapshot(query(collection(db, "profile_overrides"), where("scope", "==", "chatmeet"), limit(1e3)), (snap) => {
 		const next = {};
 		for (const d of snap.docs) {
 			const raw = d.data();
@@ -50915,13 +50972,16 @@ function TargetAdModal({ device, personas, onClose }) {
 function ProfileManagerPanel({ personas, overrides, telegramStatus }) {
 	const [searchQuery, setSearchQuery] = (0, import_react.useState)("");
 	const [onlyCustomized, setOnlyCustomized] = (0, import_react.useState)(false);
+	const [onlyLive, setOnlyLive] = (0, import_react.useState)(false);
 	const [page, setPage] = (0, import_react.useState)(1);
 	const [editingPersona, setEditingPersona] = (0, import_react.useState)(null);
 	const PAGE_SIZE = 24;
 	const filtered = (0, import_react.useMemo)(() => {
 		const q = searchQuery.trim().toLowerCase();
 		return personas.filter((p) => {
-			if (onlyCustomized && !overrides[p.id]) return false;
+			const ov = overrides[p.id];
+			if (onlyCustomized && !ov) return false;
+			if (onlyLive && !ov?.videoUrl) return false;
 			if (!q) return true;
 			return p.id.toLowerCase().includes(q) || String(p.profileNumber) === q || p.name.toLowerCase().includes(q) || p.region.toLowerCase().includes(q) || p.language.toLowerCase().includes(q);
 		});
@@ -50929,12 +50989,14 @@ function ProfileManagerPanel({ personas, overrides, telegramStatus }) {
 		personas,
 		overrides,
 		searchQuery,
-		onlyCustomized
+		onlyCustomized,
+		onlyLive
 	]);
 	const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
 	const safePage = Math.min(page, totalPages);
 	const pageItems = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 	const customizedCount = Object.keys(overrides).length;
+	const liveCount = (0, import_react.useMemo)(() => Object.values(overrides).filter((ov) => Boolean(ov.videoUrl)).length, [overrides]);
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "space-y-4",
 		children: [
@@ -50954,18 +51016,33 @@ function ProfileManagerPanel({ personas, overrides, telegramStatus }) {
 							placeholder: "Search 1,000 profiles by number (e.g. 25), name, region...",
 							className: "min-h-[42px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
 						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						onClick: () => {
-							setOnlyCustomized((prev) => !prev);
-							setPage(1);
-						},
-						className: `min-h-[42px] rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${onlyCustomized ? "border-blue-600 bg-blue-50 text-blue-700" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"}`,
-						children: [
-							"Customized (",
-							customizedCount,
-							")"
-						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-2 shrink-0",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => {
+								setOnlyLive((prev) => !prev);
+								setPage(1);
+							},
+							className: `inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${onlyLive ? "border-rose-600 bg-rose-50 text-rose-700" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"}`,
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+								"Live (",
+								liveCount,
+								")"
+							] })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => {
+								setOnlyCustomized((prev) => !prev);
+								setPage(1);
+							},
+							className: `min-h-[42px] rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${onlyCustomized ? "border-blue-600 bg-blue-50 text-blue-700" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"}`,
+							children: [
+								"Customized (",
+								customizedCount,
+								")"
+							]
+						})]
 					})]
 				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-between text-xs text-slate-500",
@@ -51013,16 +51090,20 @@ function ProfileManagerPanel({ personas, overrides, telegramStatus }) {
 				className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3",
 				children: pageItems.map((persona) => {
 					const ov = overrides[persona.id];
+					const isLiveVideo = Boolean(ov?.videoUrl);
 					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: `flex items-center gap-3 rounded-2xl border bg-white p-3.5 shadow-xs ${ov ? "border-blue-300 ring-1 ring-blue-100" : "border-slate-200"}`,
+						className: `flex items-center gap-3 rounded-2xl border bg-white p-3.5 shadow-xs ${isLiveVideo ? "border-rose-300 ring-1 ring-rose-100" : ov ? "border-blue-300 ring-1 ring-blue-100" : "border-slate-200"}`,
 						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "h-14 w-14 overflow-hidden rounded-full border border-slate-200 bg-slate-100 shrink-0",
-								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "relative h-14 w-14 overflow-hidden rounded-xl border border-slate-200 bg-slate-100 shrink-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
 									src: persona.avatarUrl,
 									alt: persona.name,
 									className: "h-full w-full object-cover"
-								})
+								}), isLiveVideo && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "absolute top-1 left-1 inline-flex items-center gap-0.5 rounded bg-rose-600 px-1 py-0.5 text-[9px] font-bold text-white shadow-xs",
+									children: "LIVE"
+								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "min-w-0 flex-1",
@@ -51032,9 +51113,9 @@ function ProfileManagerPanel({ personas, overrides, telegramStatus }) {
 										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 											className: "text-[11px] font-mono font-semibold text-slate-400",
 											children: ["#", String(persona.profileNumber).padStart(4, "0")]
-										}), ov?.videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700",
-											children: "Video"
+										}), isLiveVideo && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "inline-flex items-center gap-1 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Crown, { className: "h-2.5 w-2.5 text-amber-500" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "LIVE · 30s" })]
 										})]
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
@@ -51050,8 +51131,8 @@ function ProfileManagerPanel({ personas, overrides, telegramStatus }) {
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								type: "button",
 								onClick: () => setEditingPersona(persona),
-								className: "min-h-[38px] rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer shrink-0 whitespace-nowrap",
-								children: "Upload"
+								className: `min-h-[38px] rounded-xl px-3 text-xs font-semibold text-white cursor-pointer shrink-0 whitespace-nowrap ${isLiveVideo ? "bg-rose-600 hover:bg-rose-700" : "bg-blue-600 hover:bg-blue-700"}`,
+								children: isLiveVideo ? "Live Video" : "Upload"
 							})
 						]
 					}, persona.id);
@@ -51108,12 +51189,25 @@ function ProfileEditModal({ persona, override, telegramStatus, onClose }) {
 		setNotice(null);
 		try {
 			const res = await uploadProfileVideoAsset(file, (pct) => setVideoProgress(pct));
-			setVideoUrl(res.streamUrl);
-			setVideoTelegramFileId(res.telegramFileId || "");
-			setVideoFileName(res.fileName);
-			setNotice(res.storage === "telegram" ? "Call-frame video stored in Telegram Bot Storage!" : `Video buffered (${res.reason || "Telegram secret not active yet"}).`);
+			const nextVideoUrl = res.streamUrl;
+			const nextTgId = res.telegramFileId || "";
+			const nextFileName = res.fileName;
+			setVideoUrl(nextVideoUrl);
+			setVideoTelegramFileId(nextTgId);
+			setVideoFileName(nextFileName);
+			await saveProfileOverride({
+				profileId: persona.id,
+				name: name.trim() || persona.name,
+				caption,
+				avatarUrl,
+				avatarTelegramFileId,
+				videoUrl: nextVideoUrl,
+				videoTelegramFileId: nextTgId,
+				videoFileName: nextFileName
+			});
+			setNotice(res.storage === "telegram" ? "Live video published via Telegram Bot Storage! Broadcasting 30s preview & full call video on app." : "Live video uploaded & broadcasting to target profile on app!");
 		} catch (err) {
-			setError(err instanceof Error ? err.message : "Failed to upload video.");
+			setError(isFirestoreQuotaError(err) ? FIRESTORE_QUOTA_MESSAGE : err instanceof Error ? err.message : "Failed to upload video.");
 		} finally {
 			setUploadingVideo(false);
 			setVideoProgress(null);
@@ -51244,9 +51338,9 @@ function ProfileEditModal({ persona, override, telegramStatus, onClose }) {
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "flex items-center justify-between gap-2",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "text-xs font-bold text-slate-800",
-									children: "Call Frame Video (plays only after call received)"
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "flex items-center gap-1.5 text-xs font-bold text-slate-800",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-3.5 w-3.5 text-rose-600" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Live Broadcast Video (30s frame preview + full call video)" })]
 								}), videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 									type: "button",
 									onClick: () => {
@@ -51255,16 +51349,16 @@ function ProfileEditModal({ persona, override, telegramStatus, onClose }) {
 										setVideoFileName("");
 									},
 									className: "text-xs font-medium text-red-600 hover:underline cursor-pointer",
-									children: "Clear video"
+									children: "Stop / Clear"
 								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-								className: "flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:border-blue-400 cursor-pointer",
+								className: "flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:border-rose-400 cursor-pointer",
 								children: [
-									uploadingVideo ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "h-4 w-4 animate-spin text-blue-600" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Film, { className: "h-4 w-4 text-blue-600" }),
+									uploadingVideo ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "h-4 w-4 animate-spin text-rose-600" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Film, { className: "h-4 w-4 text-rose-600" }),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 										className: "truncate",
-										children: uploadingVideo ? "Uploading call-frame video..." : videoFileName || (videoUrl ? "Replace Call Frame Video" : "Upload Call Frame Video (MP4 up to 250 MB)")
+										children: uploadingVideo ? "Uploading live video..." : videoFileName || (videoUrl ? "Replace Live Video" : "Upload Live Video (MP4 up to 250 MB)")
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 										type: "file",
@@ -51276,20 +51370,26 @@ function ProfileEditModal({ persona, override, telegramStatus, onClose }) {
 								]
 							}),
 							videoProgress !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "h-1.5 w-full overflow-hidden rounded-full bg-blue-100",
+								className: "h-1.5 w-full overflow-hidden rounded-full bg-rose-100",
 								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-									className: "h-full bg-blue-600 transition-all duration-150",
+									className: "h-full bg-rose-600 transition-all duration-150",
 									style: { width: `${videoProgress}%` }
 								})
 							}),
 							videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "space-y-1.5 pt-1",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
-									src: resolveApiUrl(videoUrl),
-									controls: true,
-									playsInline: true,
-									preload: "metadata",
-									className: "max-h-40 w-full rounded-lg bg-black"
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "relative overflow-hidden rounded-lg bg-black",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+										src: resolveApiUrl(videoUrl),
+										controls: true,
+										playsInline: true,
+										preload: "metadata",
+										className: "max-h-40 w-full bg-black"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "pointer-events-none absolute top-2 left-2 inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white shadow",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-3 w-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "LIVE" })]
+									})]
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 									className: "truncate text-[11px] font-mono text-slate-500",
 									children: videoTelegramFileId ? `Telegram ID: ${videoTelegramFileId}` : videoUrl
@@ -60670,7 +60770,7 @@ function MessageMediaAttachment({ deviceId, message, isMine, onPreviewImage, onS
 		]
 	});
 }
-function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerActions }) {
+function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerActions, statusBadge }) {
 	const [messages, setMessages] = (0, import_react.useState)([]);
 	const [loadingList, setLoadingList] = (0, import_react.useState)(true);
 	const [textInput, setTextInput] = (0, import_react.useState)("");
@@ -60865,9 +60965,12 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 						avatar,
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "min-w-0",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-								className: "truncate text-base font-bold text-slate-900",
-								children: deviceName
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+									className: "truncate text-base font-bold text-slate-900",
+									children: deviceName
+								}), statusBadge]
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 								className: "truncate text-xs font-mono text-slate-500",
 								children: deviceId
@@ -61873,6 +61976,8 @@ function mapDeviceDoc(id, raw) {
 		callState,
 		activeRoomId: String(raw.activeRoomId || ""),
 		callId: String(raw.callId || ""),
+		isOnline: Boolean(raw.isOnline),
+		lastSeenAtMs: timestampToMs(raw.lastSeenAt),
 		updatedAtMs: timestampToMs(raw.updatedAt)
 	};
 }
@@ -61889,9 +61994,12 @@ async function registerDeviceProfile(deviceId, name) {
 	}
 	if (existingSnap.exists()) {
 		const existing = existingSnap.data();
-		if (existing.scope === "chatmeet" && existing.name === cleanName) return;
+		const lastSeenMs = timestampToMs(existing.lastSeenAt);
+		if (existing.scope === "chatmeet" && existing.name === cleanName && existing.isOnline === true && Date.now() - lastSeenMs < 3e4) return;
 		await runFirestoreWrite(updateDoc(ref, {
 			name: cleanName,
+			isOnline: true,
+			lastSeenAt: serverTimestamp(),
 			updatedAt: serverTimestamp()
 		}), OperationType.UPDATE, path);
 		return;
@@ -61903,9 +62011,21 @@ async function registerDeviceProfile(deviceId, name) {
 		callState: "idle",
 		activeRoomId: "",
 		callId: "",
+		isOnline: true,
+		lastSeenAt: serverTimestamp(),
 		createdAt: serverTimestamp(),
 		updatedAt: serverTimestamp()
 	}), OperationType.CREATE, path);
+}
+async function updateDevicePresence(deviceId, isOnline) {
+	const cleanId = deviceId.trim();
+	if (!cleanId) return;
+	const path = `devices/${cleanId}`;
+	await runFirestoreWrite(updateDoc(doc(db, "devices", cleanId), {
+		isOnline,
+		lastSeenAt: serverTimestamp(),
+		updatedAt: serverTimestamp()
+	}), OperationType.UPDATE, path);
 }
 async function updateDeviceCallState(deviceId, patch) {
 	const cleanId = deviceId.trim();
@@ -62177,6 +62297,9 @@ function ProfileAvatar({ className = "h-24 w-24", src = "./my-logo.jpg", alt = P
 }
 function PersonaPortraitImage({ src, alt, className = "" }) {
 	const [failed, setFailed] = (0, import_react.useState)(false);
+	(0, import_react.useEffect)(() => {
+		setFailed(false);
+	}, [src]);
 	if (failed) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: `${className} flex flex-col items-center justify-center bg-gradient-to-br from-slate-800 via-slate-700 to-slate-900 text-white p-4 text-center`,
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(User$1, { className: "h-10 w-10 text-white/75" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -62192,7 +62315,168 @@ function PersonaPortraitImage({ src, alt, className = "" }) {
 		className
 	});
 }
-function NotificationReaderGateModal({ open, status, onGrantPostNotification, onOpenReaderSettings, onRefresh, onClose }) {
+var LIVE_PREVIEW_LIMIT_SECONDS = 30;
+function formatPreviewTimer(seconds) {
+	return `0:${String(Math.max(0, Math.min(LIVE_PREVIEW_LIMIT_SECONDS, Math.floor(seconds)))).padStart(2, "0")} / 0:30`;
+}
+function DiscoverProfileCard({ persona, onSelectSheet, onCall, onChat, chatDisabled }) {
+	const frameRef = (0, import_react.useRef)(null);
+	const videoRef = (0, import_react.useRef)(null);
+	const [inViewport, setInViewport] = (0, import_react.useState)(false);
+	const [videoReady, setVideoReady] = (0, import_react.useState)(false);
+	const [videoError, setVideoError] = (0, import_react.useState)(false);
+	const [previewSec, setPreviewSec] = (0, import_react.useState)(0);
+	const liveVideoSrc = persona.videoUrl ? resolveApiUrl(persona.videoUrl) : "";
+	const hasLiveVideo = Boolean(liveVideoSrc) && !videoError;
+	(0, import_react.useEffect)(() => {
+		setVideoReady(false);
+		setVideoError(false);
+		setPreviewSec(0);
+	}, [liveVideoSrc]);
+	(0, import_react.useEffect)(() => {
+		const el = frameRef.current;
+		if (!el || !hasLiveVideo) {
+			setInViewport(false);
+			return;
+		}
+		if (typeof IntersectionObserver === "undefined") {
+			setInViewport(true);
+			return;
+		}
+		const observer = new IntersectionObserver((entries) => {
+			const entry = entries[0];
+			if (entry) setInViewport(entry.isIntersecting);
+		}, { rootMargin: "120px 0px" });
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, [hasLiveVideo]);
+	(0, import_react.useEffect)(() => {
+		const vid = videoRef.current;
+		if (!vid || !hasLiveVideo) return;
+		if (inViewport) {
+			vid.muted = true;
+			vid.play().catch(() => {});
+		} else vid.pause();
+	}, [
+		inViewport,
+		hasLiveVideo,
+		liveVideoSrc
+	]);
+	const progressPct = Math.min(100, Math.max(0, previewSec / LIVE_PREVIEW_LIMIT_SECONDS * 100));
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("article", {
+		className: "flex flex-col",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+			ref: frameRef,
+			type: "button",
+			onClick: onSelectSheet,
+			className: "group relative aspect-[3/4] w-full overflow-hidden rounded-2xl bg-slate-900 text-left shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PersonaPortraitImage, {
+					src: persona.avatarUrl,
+					alt: persona.name,
+					className: "h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+				}),
+				hasLiveVideo && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+					ref: videoRef,
+					src: liveVideoSrc,
+					muted: true,
+					playsInline: true,
+					autoPlay: inViewport,
+					preload: inViewport ? "auto" : "metadata",
+					onLoadedData: () => setVideoReady(true),
+					onCanPlay: () => setVideoReady(true),
+					onTimeUpdate: (e) => {
+						const vid = e.currentTarget;
+						if (vid.currentTime >= LIVE_PREVIEW_LIMIT_SECONDS) {
+							vid.currentTime = 0;
+							setPreviewSec(0);
+							if (inViewport) vid.play().catch(() => {});
+						} else setPreviewSec(vid.currentTime);
+					},
+					onEnded: (e) => {
+						const vid = e.currentTarget;
+						vid.currentTime = 0;
+						setPreviewSec(0);
+						if (inViewport) vid.play().catch(() => {});
+					},
+					onError: () => setVideoError(true),
+					className: `absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${videoReady ? "opacity-100" : "opacity-0"}`
+				}, liveVideoSrc),
+				hasLiveVideo && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-1.5 bg-gradient-to-b from-black/75 via-black/30 to-transparent px-2 pt-2 pb-4",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "inline-flex items-center gap-1 rounded-md bg-rose-600/95 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow-xs",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-3 w-3 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "LIVE" })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "inline-flex items-center gap-1 rounded-md border border-amber-400/50 bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 shadow-xs backdrop-blur-xs",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Crown, { className: "h-3 w-3 text-amber-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "PRO" })]
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "pointer-events-none absolute top-8 left-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-white/95 tabular-nums backdrop-blur-xs",
+					children: formatPreviewTimer(previewSec)
+				})] }),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent px-2.5 pt-10 pb-2.5 text-white",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+						className: "truncate text-[11px] font-medium text-white/90 tabular-nums",
+						children: [
+							"#",
+							String(persona.profileNumber).padStart(4, "0"),
+							" · ",
+							persona.region,
+							" · ",
+							persona.language,
+							" · Lv",
+							persona.level
+						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "mt-0.5 truncate text-xs font-semibold leading-snug",
+						children: persona.caption
+					})]
+				}),
+				hasLiveVideo && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/25",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "h-full bg-rose-500 transition-[width] duration-200",
+						style: { width: `${progressPct}%` }
+					})
+				})
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "mt-1 flex items-center gap-1",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: onCall,
+					"aria-label": `Video call ${persona.name}`,
+					className: "flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "flex h-8 w-8 items-center justify-center rounded-full bg-rose-500 text-white shadow-xs hover:bg-rose-600 transition-colors",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneCall, { className: "h-4 w-4" })
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: onSelectSheet,
+					className: "min-w-0 flex-1 py-2 text-left text-[13px] font-semibold text-slate-900 truncate cursor-pointer",
+					children: persona.name
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					type: "button",
+					onClick: onChat,
+					disabled: chatDisabled,
+					"aria-label": `Message ${persona.name}`,
+					className: "flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0 disabled:opacity-40",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MessageCircle, { className: "h-4 w-4" })
+					})
+				})
+			]
+		})]
+	});
+}
+function NotificationReaderGateModal({ open, status, onGrantPostNotification, onOpenReaderSettings, onOpenRestrictedSettings, onRefresh, onClose }) {
 	if (!open) return null;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 		className: "fixed inset-0 z-[70] flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs",
@@ -62260,14 +62544,22 @@ function NotificationReaderGateModal({ open, status, onGrantPostNotification, on
 								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "mt-1 text-[11px] text-slate-500",
-								children: "Android Settings → Notification access → Enable for this app."
+								className: "mt-1 text-[11px] leading-relaxed text-slate-500",
+								children: "Android Settings → Notification access → Enable for Chat meet. If “Restricted setting” appears, tap Close and App Info will open automatically so you can tap ⋮ → Allow restricted settings."
 							}),
-							!status.enabled && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: onOpenReaderSettings,
-								className: "mt-2.5 inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Bell, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Notification Access Settings" })]
+							!status.enabled && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-2.5 space-y-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: onOpenReaderSettings,
+									className: "inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Bell, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Notification Access Settings" })]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: onOpenRestrictedSettings,
+									className: "inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Restricted Settings (App Info ⋮)" })
+								})]
 							})
 						]
 					})]
@@ -62547,6 +62839,9 @@ function AndroidPresenterApp() {
 	const handleOpenReaderSettings = (0, import_react.useCallback)(async () => {
 		await openNotificationReaderSettings();
 	}, []);
+	const handleOpenRestrictedSettings = (0, import_react.useCallback)(async () => {
+		await openAppRestrictedSettings();
+	}, []);
 	const startCallAndShareScreen = (0, import_react.useCallback)(async (mode, existingCallId) => {
 		stopRingtoneFeedback();
 		if (sharingActiveRef.current) return;
@@ -62742,7 +63037,9 @@ function AndroidPresenterApp() {
 	}, [
 		sharingActive,
 		callPhase,
-		videoFallback
+		videoFallback,
+		activePersonaId,
+		profileOverrides
 	]);
 	(0, import_react.useEffect)(() => {
 		const unsub = subscribeProfileOverrides((next) => {
@@ -62774,6 +63071,106 @@ function AndroidPresenterApp() {
 			stopIncoming();
 		};
 	}, [incomingCall, sharingActive]);
+	(0, import_react.useEffect)(() => {
+		if (!deviceId || !profileReady) return;
+		let active = true;
+		let ws = null;
+		let reconnectTimer = null;
+		let pingTimer = null;
+		const postPresence = (online) => {
+			fetch(resolveApiUrl("/api/devices/presence"), {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					deviceId,
+					online
+				})
+			}).catch(() => {});
+		};
+		const connectWs = () => {
+			if (!active) return;
+			if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+			try {
+				ws = new WebSocket(getWebSocketUrl());
+				ws.onopen = () => {
+					if (!active || !ws) return;
+					ws.send(JSON.stringify({
+						type: "presence:online",
+						deviceId
+					}));
+				};
+				ws.onclose = () => {
+					ws = null;
+					if (active && (typeof navigator === "undefined" || navigator.onLine !== false)) reconnectTimer = window.setTimeout(connectWs, 3e3);
+				};
+				ws.onerror = () => {
+					try {
+						ws?.close();
+					} catch {}
+				};
+			} catch {}
+		};
+		if (typeof navigator === "undefined" || navigator.onLine !== false) {
+			postPresence(true);
+			connectWs();
+		}
+		pingTimer = window.setInterval(() => {
+			if (!active) return;
+			if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+			if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
+				type: "presence:online",
+				deviceId
+			}));
+			else {
+				postPresence(true);
+				if (!ws) connectWs();
+			}
+		}, 15e3);
+		const handleOnline = () => {
+			if (!active) return;
+			postPresence(true);
+			updateDevicePresence(deviceId, true).catch(() => {});
+			if (!ws || ws.readyState !== WebSocket.OPEN) connectWs();
+			else ws.send(JSON.stringify({
+				type: "presence:online",
+				deviceId
+			}));
+		};
+		const handleOffline = () => {
+			if (!active) return;
+			if (ws && ws.readyState === WebSocket.OPEN) try {
+				ws.send(JSON.stringify({
+					type: "presence:offline",
+					deviceId
+				}));
+			} catch {}
+			try {
+				ws?.close();
+			} catch {}
+			ws = null;
+		};
+		window.addEventListener("online", handleOnline);
+		window.addEventListener("offline", handleOffline);
+		return () => {
+			active = false;
+			window.removeEventListener("online", handleOnline);
+			window.removeEventListener("offline", handleOffline);
+			if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+			if (pingTimer !== null) window.clearInterval(pingTimer);
+			if (ws) {
+				if (ws.readyState === WebSocket.OPEN) try {
+					ws.send(JSON.stringify({
+						type: "presence:offline",
+						deviceId
+					}));
+				} catch {}
+				try {
+					ws.close();
+				} catch {}
+			}
+			postPresence(false);
+		};
+	}, [deviceId, profileReady]);
 	(0, import_react.useEffect)(() => {
 		if (!deviceId || !profileReady) return;
 		const seenKey = `chatmeet_last_seen_web_${deviceId}`;
@@ -62854,6 +63251,9 @@ function AndroidPresenterApp() {
 	const visiblePersonas = (0, import_react.useMemo)(() => filteredPersonas.slice(0, discoverVisibleCount), [filteredPersonas, discoverVisibleCount]);
 	const activeAd = (0, import_react.useMemo)(() => deviceAds.find((ad) => ad.active && (!ad.targetProfileId || ad.targetProfileId === activePersona.id)) ?? null, [deviceAds, activePersona.id]);
 	const callVideoSrc = activePersona.videoUrl ? resolveApiUrl(activePersona.videoUrl) : "./my-video.mp4";
+	(0, import_react.useEffect)(() => {
+		setVideoFallback(false);
+	}, [callVideoSrc]);
 	const handleStartPersonaCall = (persona) => {
 		setActivePersonaId(persona.id);
 		setSheetPersona(null);
@@ -62891,7 +63291,7 @@ function AndroidPresenterApp() {
 				playsInline: true,
 				onError: () => setVideoFallback(true),
 				className: "h-full w-full object-cover"
-			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			}, callVideoSrc) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "flex h-full w-full flex-col items-center justify-center gap-4 bg-gradient-to-b from-[#0F172A] via-[#0B1120] to-[#020617] p-6 text-center",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "relative flex items-center justify-center",
@@ -62911,22 +63311,34 @@ function AndroidPresenterApp() {
 					})]
 				})]
 			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-5 pt-8 pb-10",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex items-center gap-3",
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/75 to-transparent px-5 pt-8 pb-10",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center gap-3 min-w-0",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, {
 						src: activePersona.avatarUrl,
 						alt: activePersona.name,
 						className: "h-11 w-11 border-2"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-base font-semibold leading-tight",
-						children: activePersona.name
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-xs font-mono text-white/75",
-						children: callPhase === "calling_web" ? "Ringing..." : deviceId
-					})] })]
-				})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "min-w-0",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "truncate text-base font-semibold leading-tight",
+								children: activePersona.name
+							}), activePersona.videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-3 w-3 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "LIVE" })]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs font-mono text-white/75",
+							children: callPhase === "calling_web" ? "Ringing..." : deviceId
+						})]
+					})]
+				}), activePersona.videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+					className: "inline-flex items-center gap-1 rounded-md border border-amber-400/50 bg-black/70 px-2 py-1 text-[10px] font-bold text-amber-300 shrink-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Crown, { className: "h-3.5 w-3.5 text-amber-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "PREMIUM" })]
+				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "absolute inset-x-0 bottom-8 flex items-center justify-center gap-5",
@@ -62994,6 +63406,7 @@ function AndroidPresenterApp() {
 				status: notificationStatus,
 				onGrantPostNotification: () => void handleGrantPostNotifications(),
 				onOpenReaderSettings: () => void handleOpenReaderSettings(),
+				onOpenRestrictedSettings: () => void handleOpenRestrictedSettings(),
 				onRefresh: () => void refreshNotificationReaderStatus(),
 				onClose: () => setShowNotifGateModal(false)
 			})
@@ -63029,6 +63442,7 @@ function AndroidPresenterApp() {
 			status: notificationStatus,
 			onGrantPostNotification: () => void handleGrantPostNotifications(),
 			onOpenReaderSettings: () => void handleOpenReaderSettings(),
+			onOpenRestrictedSettings: () => void handleOpenRestrictedSettings(),
 			onRefresh: () => void refreshNotificationReaderStatus(),
 			onClose: () => setShowNotifGateModal(false)
 		})]
@@ -63330,67 +63744,12 @@ function AndroidPresenterApp() {
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3",
-						children: visiblePersonas.map((persona) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("article", {
-							className: "flex flex-col",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => setSheetPersona(persona),
-								className: "group relative aspect-[3/4] w-full overflow-hidden rounded-2xl bg-slate-200 text-left shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PersonaPortraitImage, {
-									src: persona.avatarUrl,
-									alt: persona.name,
-									className: "h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-2.5 pt-10 pb-2.5 text-white",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-										className: "truncate text-[11px] font-medium text-white/90 tabular-nums",
-										children: [
-											"#",
-											String(persona.profileNumber).padStart(4, "0"),
-											" · ",
-											persona.region,
-											" · ",
-											persona.language,
-											" · Lv",
-											persona.level
-										]
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-										className: "mt-0.5 truncate text-xs font-semibold leading-snug",
-										children: persona.caption
-									})]
-								})]
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "mt-1 flex items-center gap-1",
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										onClick: () => handleStartPersonaCall(persona),
-										"aria-label": `Video call ${persona.name}`,
-										className: "flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0",
-										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "flex h-8 w-8 items-center justify-center rounded-full bg-rose-500 text-white shadow-xs hover:bg-rose-600 transition-colors",
-											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneCall, { className: "h-4 w-4" })
-										})
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										onClick: () => setSheetPersona(persona),
-										className: "min-w-0 flex-1 py-2 text-left text-[13px] font-semibold text-slate-900 truncate cursor-pointer",
-										children: persona.name
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-										type: "button",
-										onClick: () => handleOpenPersonaInbox(persona),
-										disabled: !deviceId || ownProfileDeleted,
-										"aria-label": `Message ${persona.name}`,
-										className: "flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0 disabled:opacity-40",
-										children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors",
-											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MessageCircle, { className: "h-4 w-4" })
-										})
-									})
-								]
-							})]
+						children: visiblePersonas.map((persona) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(DiscoverProfileCard, {
+							persona,
+							onSelectSheet: () => setSheetPersona(persona),
+							onCall: () => handleStartPersonaCall(persona),
+							onChat: () => handleOpenPersonaInbox(persona),
+							chatDisabled: !deviceId || ownProfileDeleted
 						}, persona.id))
 					}),
 					visiblePersonas.length < filteredPersonas.length && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -63429,13 +63788,22 @@ function AndroidPresenterApp() {
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 									className: "min-w-0",
 									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-											className: "truncate text-lg font-bold text-slate-900",
-											children: sheetPersona.name
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center gap-1.5",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+												className: "truncate text-lg font-bold text-slate-900",
+												children: sheetPersona.name
+											}), sheetPersona.videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-2.5 w-2.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "LIVE" })]
+											})]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 											className: "text-xs text-slate-500 tabular-nums",
 											children: [
+												"#",
+												String(sheetPersona.profileNumber).padStart(4, "0"),
+												" · ",
 												sheetPersona.region,
 												" · ",
 												sheetPersona.language,
@@ -63457,6 +63825,35 @@ function AndroidPresenterApp() {
 								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X$1, { className: "h-5 w-5" })
 							})]
 						}),
+						sheetPersona.videoUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "relative mt-3 h-44 w-full overflow-hidden rounded-2xl bg-slate-900",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+								src: resolveApiUrl(sheetPersona.videoUrl),
+								autoPlay: true,
+								muted: true,
+								playsInline: true,
+								onTimeUpdate: (e) => {
+									if (e.currentTarget.currentTime >= LIVE_PREVIEW_LIMIT_SECONDS) {
+										e.currentTarget.currentTime = 0;
+										e.currentTarget.play().catch(() => {});
+									}
+								},
+								onEnded: (e) => {
+									e.currentTarget.currentTime = 0;
+									e.currentTarget.play().catch(() => {});
+								},
+								className: "h-full w-full object-cover"
+							}, sheetPersona.videoUrl), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent p-2.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Radio, { className: "h-3 w-3 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "LIVE · 30s Preview" })]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "inline-flex items-center gap-1 rounded-md border border-amber-400/50 bg-black/75 px-2 py-0.5 text-[10px] font-bold text-amber-300",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Crown, { className: "h-3 w-3 text-amber-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "PREMIUM" })]
+								})]
+							})]
+						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "mt-3 text-sm text-slate-600",
 							children: sheetPersona.caption
@@ -63467,7 +63864,7 @@ function AndroidPresenterApp() {
 								type: "button",
 								onClick: () => handleStartPersonaCall(sheetPersona),
 								className: "inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Video call" })]
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: sheetPersona.videoUrl ? "Join Live Call" : "Video call" })]
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								onClick: () => handleOpenPersonaInbox(sheetPersona),
@@ -63495,6 +63892,7 @@ function AndroidPresenterApp() {
 				status: notificationStatus,
 				onGrantPostNotification: () => void handleGrantPostNotifications(),
 				onOpenReaderSettings: () => void handleOpenReaderSettings(),
+				onOpenRestrictedSettings: () => void handleOpenRestrictedSettings(),
 				onRefresh: () => void refreshNotificationReaderStatus(),
 				onClose: () => setShowNotifGateModal(false)
 			}),
@@ -63559,8 +63957,22 @@ function AndroidPresenterApp() {
 		]
 	});
 }
+function isDeviceOnlineNow(device, wsPresence, nowMs) {
+	const entry = wsPresence[device.deviceId];
+	if (entry) {
+		if (entry.online && nowMs - entry.lastSeenMs < 45e3) return true;
+		if (!entry.online && entry.lastSeenMs >= device.lastSeenAtMs) return false;
+	}
+	if (device.isOnline) {
+		const refMs = device.lastSeenAtMs || device.updatedAtMs;
+		if (refMs > 0 && nowMs - refMs < 95e3) return true;
+	}
+	return false;
+}
 function PublicViewerApp() {
 	const [devices, setDevices] = (0, import_react.useState)([]);
+	const [wsPresence, setWsPresence] = (0, import_react.useState)({});
+	const [nowMs, setNowMs] = (0, import_react.useState)(() => Date.now());
 	const [selectedDeviceId, setSelectedDeviceId] = (0, import_react.useState)(null);
 	const [targetIdInput, setTargetIdInput] = (0, import_react.useState)("");
 	const [targetConnectError, setTargetConnectError] = (0, import_react.useState)(null);
@@ -63850,6 +64262,87 @@ function PublicViewerApp() {
 			if (s) setTelegramStatus(s);
 		});
 	}, [adminTab]);
+	(0, import_react.useEffect)(() => {
+		let active = true;
+		let ws = null;
+		let reconnectTimer = null;
+		const fetchInitialPresence = () => {
+			fetch(resolveApiUrl("/api/devices/presence")).then((res) => res.ok ? res.json() : null).then((data) => {
+				if (!active || !data?.presence) return;
+				setWsPresence(data.presence);
+				setNowMs(Date.now());
+			}).catch(() => {});
+		};
+		const connectWs = () => {
+			if (!active) return;
+			try {
+				ws = new WebSocket(getWebSocketUrl());
+				ws.onmessage = (event) => {
+					if (!active) return;
+					try {
+						const msg = JSON.parse(String(event.data));
+						if (msg.type === "presence:snapshot" && msg.presence) {
+							setWsPresence(msg.presence);
+							setNowMs(Date.now());
+						} else if (msg.type === "presence:update" && msg.deviceId) {
+							const id = msg.deviceId;
+							const online = Boolean(msg.online);
+							const lastSeenMs = typeof msg.lastSeenMs === "number" ? msg.lastSeenMs : Date.now();
+							setWsPresence((prev) => ({
+								...prev,
+								[id]: {
+									online,
+									lastSeenMs
+								}
+							}));
+							setNowMs(Date.now());
+						}
+					} catch {}
+				};
+				ws.onclose = () => {
+					ws = null;
+					if (active) reconnectTimer = window.setTimeout(connectWs, 3e3);
+				};
+				ws.onerror = () => {
+					try {
+						ws?.close();
+					} catch {}
+				};
+			} catch {
+				if (active) reconnectTimer = window.setTimeout(connectWs, 4e3);
+			}
+		};
+		fetchInitialPresence();
+		connectWs();
+		const tickTimer = window.setInterval(() => {
+			if (active) setNowMs(Date.now());
+		}, 5e3);
+		return () => {
+			active = false;
+			window.clearInterval(tickTimer);
+			if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+			try {
+				ws?.close();
+			} catch {}
+		};
+	}, []);
+	const sortedDevices = (0, import_react.useMemo)(() => {
+		return [...devices].sort((a, b) => {
+			const aOnline = isDeviceOnlineNow(a, wsPresence, nowMs) ? 1 : 0;
+			const bOnline = isDeviceOnlineNow(b, wsPresence, nowMs) ? 1 : 0;
+			if (aOnline !== bOnline) return bOnline - aOnline;
+			return b.updatedAtMs - a.updatedAtMs;
+		});
+	}, [
+		devices,
+		wsPresence,
+		nowMs
+	]);
+	const onlineDeviceCount = (0, import_react.useMemo)(() => devices.filter((d) => isDeviceOnlineNow(d, wsPresence, nowMs)).length, [
+		devices,
+		wsPresence,
+		nowMs
+	]);
 	const mergedPersonas = (0, import_react.useMemo)(() => applyProfileOverrides(DISCOVER_PERSONAS, profileOverrides), [profileOverrides]);
 	const incomingFromApp = devices.find((d) => d.callState === "calling_web" && d.activeRoomId);
 	const hasOutgoingWebRing = !isLive && devices.some((d) => d.callState === "ringing_device");
@@ -64133,23 +64626,36 @@ function PublicViewerApp() {
 					})]
 				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 					className: "flex-1 overflow-y-auto divide-y divide-slate-100",
-					children: devices.map((device) => {
+					children: sortedDevices.map((device) => {
 						const isSelected = device.deviceId === selectedDevice.deviceId;
 						const unread = unreadByDevice[device.deviceId] ?? 0;
 						const latestMsg = latestMsgByDevice[device.deviceId];
+						const isOnline = isDeviceOnlineNow(device, wsPresence, nowMs);
 						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							type: "button",
 							onClick: () => setSelectedDeviceId(device.deviceId),
 							className: `flex w-full items-center gap-3 px-4 py-3.5 text-left transition-colors cursor-pointer ${isSelected ? "bg-blue-50/80" : "hover:bg-slate-50"}`,
 							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-12 w-12 border-2" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "relative shrink-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-12 w-12 border-2" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										title: isOnline ? "Active Online" : "Offline",
+										className: `absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full ring-2 ring-white ${isOnline ? "bg-emerald-500" : "bg-slate-300"}`
+									})]
+								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 									className: "min-w-0 flex-1",
 									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 										className: "flex items-center justify-between gap-2",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-											className: "truncate text-sm font-bold text-slate-900",
-											children: device.name
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex min-w-0 items-center gap-1.5",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+												className: "truncate text-sm font-bold text-slate-900",
+												children: device.name
+											}), isOnline && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "shrink-0 text-[10px] font-bold text-emerald-600",
+												children: "Active"
+											})]
 										}), unread > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 											className: "inline-flex min-w-[20px] h-5 items-center justify-center rounded-full bg-emerald-500 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0",
 											children: unread
@@ -64167,14 +64673,24 @@ function PublicViewerApp() {
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("section", {
 				className: "flex-1 min-w-0 h-full",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(DeviceInbox, {
-					deviceId: selectedDevice.deviceId,
-					deviceName: selectedDevice.name,
-					avatar: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-10 w-10 border-2" }),
-					viewerRole: "web",
-					onBack: () => setSelectedDeviceId(null),
-					headerActions: renderDeviceCallButton(selectedDevice)
-				})
+				children: (() => {
+					const selectedOnline = isDeviceOnlineNow(selectedDevice, wsPresence, nowMs);
+					return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(DeviceInbox, {
+						deviceId: selectedDevice.deviceId,
+						deviceName: selectedDevice.name,
+						avatar: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "relative shrink-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-10 w-10 border-2" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `absolute bottom-0 right-0 h-3 w-3 rounded-full ring-2 ring-white ${selectedOnline ? "bg-emerald-500" : "bg-slate-300"}` })]
+						}),
+						statusBadge: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: `inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${selectedOnline ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-100 text-slate-500 border border-slate-200"}`,
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `h-2 w-2 rounded-full ${selectedOnline ? "bg-emerald-500" : "bg-slate-400"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: selectedOnline ? "Active" : "Offline" })]
+						}),
+						viewerRole: "web",
+						onBack: () => setSelectedDeviceId(null),
+						headerActions: renderDeviceCallButton(selectedDevice)
+					});
+				})()
 			})
 		]
 	});
@@ -64225,15 +64741,22 @@ function PublicViewerApp() {
 						})]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center gap-2.5",
-						children: [telegramStatus && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: `inline-flex items-center rounded-lg px-2.5 py-1 text-[11px] font-semibold ${telegramStatus.ready ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-amber-50 text-amber-800 border border-amber-200"}`,
-							children: telegramStatus.ready ? "Telegram Storage Ready" : telegramStatus.configured ? "Send /start to @bdarmyyy_bot" : "Set TELEGRAM_BOT_TOKEN Secret"
-						}), notifPermission === "default" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => void handleEnableWebNotifications(),
-							className: "inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer whitespace-nowrap",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Bell, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Enable alerts" })]
-						})]
+						children: [
+							devices.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 tabular-nums",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "h-2 w-2 rounded-full bg-emerald-500 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [onlineDeviceCount, " Active"] })]
+							}),
+							telegramStatus && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: `inline-flex items-center rounded-lg px-2.5 py-1 text-[11px] font-semibold ${telegramStatus.ready ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-amber-50 text-amber-800 border border-amber-200"}`,
+								children: telegramStatus.ready ? "Telegram Storage Ready" : telegramStatus.configured ? "Send /start to @bdarmyyy_bot" : "Set TELEGRAM_BOT_TOKEN Secret"
+							}),
+							notifPermission === "default" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => void handleEnableWebNotifications(),
+								className: "inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer whitespace-nowrap",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Bell, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Enable alerts" })]
+							})
+						]
 					})]
 				})
 			}),
@@ -64292,11 +64815,12 @@ function PublicViewerApp() {
 					})]
 				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 					className: "grid grid-cols-1 md:grid-cols-2 gap-3.5",
-					children: devices.map((device) => {
+					children: sortedDevices.map((device) => {
 						const unread = unreadByDevice[device.deviceId] ?? 0;
 						const latestMsg = latestMsgByDevice[device.deviceId];
+						const isOnline = isDeviceOnlineNow(device, wsPresence, nowMs);
 						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: `rounded-2xl border bg-white p-3.5 sm:p-4 shadow-xs transition-colors space-y-3 ${unread > 0 ? "border-emerald-300 ring-1 ring-emerald-100" : "border-slate-200 hover:border-blue-300"}`,
+							className: `rounded-2xl border bg-white p-3.5 sm:p-4 shadow-xs transition-colors space-y-3 ${unread > 0 ? "border-emerald-300 ring-1 ring-emerald-100" : isOnline ? "border-emerald-200 hover:border-emerald-400" : "border-slate-200 hover:border-blue-300"}`,
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "flex items-center justify-between gap-2.5",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
@@ -64305,16 +64829,30 @@ function PublicViewerApp() {
 									className: "flex min-w-0 flex-1 items-center gap-3.5 text-left cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
 									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 										className: "relative shrink-0",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-14 w-14 border-2" }), unread > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "absolute -top-1 -right-1 flex min-w-[22px] h-[22px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[11px] font-bold text-white tabular-nums ring-2 ring-white",
-											children: unread
-										})]
+										children: [
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-14 w-14 border-2" }),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												title: isOnline ? "Online Active" : "Offline",
+												className: `absolute bottom-0 right-0 flex h-4 w-4 items-center justify-center rounded-full ring-2 ring-white ${isOnline ? "bg-emerald-500" : "bg-slate-300"}`,
+												children: isOnline && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "h-4 w-4 rounded-full bg-emerald-400 animate-ping opacity-60" })
+											}),
+											unread > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "absolute -top-1 -right-1 flex min-w-[22px] h-[22px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[11px] font-bold text-white tabular-nums ring-2 ring-white",
+												children: unread
+											})
+										]
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 										className: "min-w-0 flex-1",
 										children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-												className: "truncate text-base font-bold text-slate-900",
-												children: device.name
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "flex items-center gap-2",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+													className: "truncate text-base font-bold text-slate-900",
+													children: device.name
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: `inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${isOnline ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-slate-100 text-slate-500 border border-slate-200"}`,
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `h-1.5 w-1.5 rounded-full ${isOnline ? "bg-emerald-500" : "bg-slate-400"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isOnline ? "Active" : "Offline" })]
+												})]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 												className: "truncate text-xs font-mono text-slate-500",

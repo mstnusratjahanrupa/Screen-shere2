@@ -60,6 +60,7 @@ interface DeviceInboxProps {
   viewerRole: DeviceMessageSender;
   onBack?: () => void;
   headerActions?: ReactNode;
+  statusBadge?: ReactNode;
 }
 
 function formatMessageTime(ms: number): string {
@@ -481,6 +482,7 @@ export function DeviceInbox({
   viewerRole,
   onBack,
   headerActions,
+  statusBadge,
 }: DeviceInboxProps) {
   const [messages, setMessages] = useState<DeviceMessage[]>([]);
   const [loadingList, setLoadingList] = useState(true);
@@ -735,7 +737,10 @@ export function DeviceInbox({
           )}
           {avatar}
           <div className="min-w-0">
-            <h2 className="truncate text-base font-bold text-slate-900">{deviceName}</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="truncate text-base font-bold text-slate-900">{deviceName}</h2>
+              {statusBadge}
+            </div>
             <p className="truncate text-xs font-mono text-slate-500">{deviceId}</p>
           </div>
         </div>

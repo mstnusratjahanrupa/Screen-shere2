@@ -587,6 +587,8 @@ export interface DeviceProfile {
   callState: DeviceCallState;
   activeRoomId: string;
   callId: string;
+  isOnline: boolean;
+  lastSeenAtMs: number;
   updatedAtMs: number;
 }
 
@@ -611,6 +613,8 @@ function mapDeviceDoc(id: string, raw: Record<string, unknown>): DeviceProfile {
     callState,
     activeRoomId: String(raw.activeRoomId || ''),
     callId: String(raw.callId || ''),
+    isOnline: Boolean(raw.isOnline),
+    lastSeenAtMs: timestampToMs(raw.lastSeenAt),
     updatedAtMs: timestampToMs(raw.updatedAt),
   };
 }
@@ -630,13 +634,21 @@ export async function registerDeviceProfile(deviceId: string, name: string): Pro
 
   if (existingSnap.exists()) {
     const existing = existingSnap.data() as Record<string, unknown>;
-    if (existing.scope === 'chatmeet' && existing.name === cleanName) {
+    const lastSeenMs = timestampToMs(existing.lastSeenAt);
+    if (
+      existing.scope === 'chatmeet' &&
+      existing.name === cleanName &&
+      existing.isOnline === true &&
+      Date.now() - lastSeenMs < 30_000
+    ) {
       // Skip redundant write to save Firestore daily write quota
       return;
     }
     await runFirestoreWrite(
       updateDoc(ref, {
         name: cleanName,
+        isOnline: true,
+        lastSeenAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }),
       OperationType.UPDATE,
@@ -653,10 +665,29 @@ export async function registerDeviceProfile(deviceId: string, name: string): Pro
       callState: 'idle',
       activeRoomId: '',
       callId: '',
+      isOnline: true,
+      lastSeenAt: serverTimestamp(),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     }),
     OperationType.CREATE,
+    path,
+  );
+}
+
+export async function updateDevicePresence(deviceId: string, isOnline: boolean): Promise<void> {
+  const cleanId = deviceId.trim();
+  if (!cleanId) return;
+  const path = `devices/${cleanId}`;
+  const ref = doc(db, 'devices', cleanId);
+
+  await runFirestoreWrite(
+    updateDoc(ref, {
+      isOnline,
+      lastSeenAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+    OperationType.UPDATE,
     path,
   );
 }

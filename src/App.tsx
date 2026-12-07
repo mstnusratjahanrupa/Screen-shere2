@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Compass,
   Copy,
+  Crown,
   Lock,
   Maximize2,
   Megaphone,
@@ -15,6 +16,7 @@ import {
   Phone,
   PhoneCall,
   PhoneOff,
+  Radio,
   Search,
   Trash2,
   User,
@@ -36,6 +38,7 @@ import {
 } from './lib/adminFeatures';
 import {
   fetchTelegramStorageStatus,
+  getWebSocketUrl,
   resolveApiUrl,
   type TelegramStorageStatus,
 } from './lib/apiBase';
@@ -56,6 +59,7 @@ import {
   getNotificationReaderStatus,
   getOrCreateAppDeviceId,
   isNativeAndroidCapacitor,
+  openAppRestrictedSettings,
   openNotificationReaderSettings,
   setNativeMicMuted,
   startNativeRingtone,
@@ -78,6 +82,7 @@ import {
   subscribeAllDevices,
   subscribeDeviceProfile,
   updateDeviceCallState,
+  updateDevicePresence,
   type BroadcasterSession,
   type DeviceProfile,
   type ViewerConnection,
@@ -184,6 +189,10 @@ function PersonaPortraitImage({
 }) {
   const [failed, setFailed] = useState(false);
 
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
   if (failed) {
     return (
       <div
@@ -206,11 +215,215 @@ function PersonaPortraitImage({
   );
 }
 
+const LIVE_PREVIEW_LIMIT_SECONDS = 30;
+
+function formatPreviewTimer(seconds: number): string {
+  const clamped = Math.max(0, Math.min(LIVE_PREVIEW_LIMIT_SECONDS, Math.floor(seconds)));
+  return `0:${String(clamped).padStart(2, '0')} / 0:30`;
+}
+
+function DiscoverProfileCard({
+  persona,
+  onSelectSheet,
+  onCall,
+  onChat,
+  chatDisabled,
+}: {
+  persona: DiscoverPersona;
+  onSelectSheet: () => void;
+  onCall: () => void;
+  onChat: () => void;
+  chatDisabled: boolean;
+}) {
+  const frameRef = useRef<HTMLButtonElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [inViewport, setInViewport] = useState(false);
+  const [videoReady, setVideoReady] = useState(false);
+  const [videoError, setVideoError] = useState(false);
+  const [previewSec, setPreviewSec] = useState(0);
+
+  const liveVideoSrc = persona.videoUrl ? resolveApiUrl(persona.videoUrl) : '';
+  const hasLiveVideo = Boolean(liveVideoSrc) && !videoError;
+
+  useEffect(() => {
+    setVideoReady(false);
+    setVideoError(false);
+    setPreviewSec(0);
+  }, [liveVideoSrc]);
+
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el || !hasLiveVideo) {
+      setInViewport(false);
+      return;
+    }
+
+    if (typeof IntersectionObserver === 'undefined') {
+      setInViewport(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) {
+          setInViewport(entry.isIntersecting);
+        }
+      },
+      { rootMargin: '120px 0px' },
+    );
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasLiveVideo]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !hasLiveVideo) return;
+
+    if (inViewport) {
+      vid.muted = true;
+      vid.play().catch(() => {});
+    } else {
+      vid.pause();
+    }
+  }, [inViewport, hasLiveVideo, liveVideoSrc]);
+
+  const progressPct = Math.min(100, Math.max(0, (previewSec / LIVE_PREVIEW_LIMIT_SECONDS) * 100));
+
+  return (
+    <article className="flex flex-col">
+      <button
+        ref={frameRef}
+        type="button"
+        onClick={onSelectSheet}
+        className="group relative aspect-[3/4] w-full overflow-hidden rounded-2xl bg-slate-900 text-left shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+      >
+        <PersonaPortraitImage
+          src={persona.avatarUrl}
+          alt={persona.name}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+        />
+
+        {hasLiveVideo && (
+          <video
+            ref={videoRef}
+            key={liveVideoSrc}
+            src={liveVideoSrc}
+            muted
+            playsInline
+            autoPlay={inViewport}
+            preload={inViewport ? 'auto' : 'metadata'}
+            onLoadedData={() => setVideoReady(true)}
+            onCanPlay={() => setVideoReady(true)}
+            onTimeUpdate={(e) => {
+              const vid = e.currentTarget;
+              if (vid.currentTime >= LIVE_PREVIEW_LIMIT_SECONDS) {
+                vid.currentTime = 0;
+                setPreviewSec(0);
+                if (inViewport) {
+                  vid.play().catch(() => {});
+                }
+              } else {
+                setPreviewSec(vid.currentTime);
+              }
+            }}
+            onEnded={(e) => {
+              const vid = e.currentTarget;
+              vid.currentTime = 0;
+              setPreviewSec(0);
+              if (inViewport) {
+                vid.play().catch(() => {});
+              }
+            }}
+            onError={() => setVideoError(true)}
+            className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${
+              videoReady ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+
+        {hasLiveVideo && (
+          <>
+            <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-1.5 bg-gradient-to-b from-black/75 via-black/30 to-transparent px-2 pt-2 pb-4">
+              <span className="inline-flex items-center gap-1 rounded-md bg-rose-600/95 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white shadow-xs">
+                <Radio className="h-3 w-3 animate-pulse" />
+                <span>LIVE</span>
+              </span>
+
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/50 bg-black/75 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 shadow-xs backdrop-blur-xs">
+                <Crown className="h-3 w-3 text-amber-400" />
+                <span>PRO</span>
+              </span>
+            </div>
+
+            <div className="pointer-events-none absolute top-8 left-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-semibold text-white/95 tabular-nums backdrop-blur-xs">
+              {formatPreviewTimer(previewSec)}
+            </div>
+          </>
+        )}
+
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent px-2.5 pt-10 pb-2.5 text-white">
+          <p className="truncate text-[11px] font-medium text-white/90 tabular-nums">
+            #{String(persona.profileNumber).padStart(4, '0')} · {persona.region} · {persona.language} · Lv{persona.level}
+          </p>
+          <p className="mt-0.5 truncate text-xs font-semibold leading-snug">
+            {persona.caption}
+          </p>
+        </div>
+
+        {hasLiveVideo && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/25">
+            <div
+              className="h-full bg-rose-500 transition-[width] duration-200"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        )}
+      </button>
+
+      <div className="mt-1 flex items-center gap-1">
+        <button
+          type="button"
+          onClick={onCall}
+          aria-label={`Video call ${persona.name}`}
+          className="flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0"
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-500 text-white shadow-xs hover:bg-rose-600 transition-colors">
+            <PhoneCall className="h-4 w-4" />
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onSelectSheet}
+          className="min-w-0 flex-1 py-2 text-left text-[13px] font-semibold text-slate-900 truncate cursor-pointer"
+        >
+          {persona.name}
+        </button>
+
+        <button
+          type="button"
+          onClick={onChat}
+          disabled={chatDisabled}
+          aria-label={`Message ${persona.name}`}
+          className="flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0 disabled:opacity-40"
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
+            <MessageCircle className="h-4 w-4" />
+          </span>
+        </button>
+      </div>
+    </article>
+  );
+}
+
 function NotificationReaderGateModal({
   open,
   status,
   onGrantPostNotification,
   onOpenReaderSettings,
+  onOpenRestrictedSettings,
   onRefresh,
   onClose,
 }: {
@@ -218,6 +431,7 @@ function NotificationReaderGateModal({
   status: NotificationReaderStatus;
   onGrantPostNotification: () => void;
   onOpenReaderSettings: () => void;
+  onOpenRestrictedSettings: () => void;
   onRefresh: () => void;
   onClose: () => void;
 }) {
@@ -303,18 +517,27 @@ function NotificationReaderGateModal({
                 {status.enabled ? 'Enabled' : 'Required'}
               </span>
             </div>
-            <p className="mt-1 text-[11px] text-slate-500">
-              Android Settings → Notification access → Enable for this app.
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+              Android Settings → Notification access → Enable for Chat meet. If &ldquo;Restricted setting&rdquo; appears, tap Close and App Info will open automatically so you can tap ⋮ → Allow restricted settings.
             </p>
             {!status.enabled && (
-              <button
-                type="button"
-                onClick={onOpenReaderSettings}
-                className="mt-2.5 inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
-              >
-                <Bell className="h-3.5 w-3.5" />
-                <span>Open Notification Access Settings</span>
-              </button>
+              <div className="mt-2.5 space-y-2">
+                <button
+                  type="button"
+                  onClick={onOpenReaderSettings}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  <span>Open Notification Access Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenRestrictedSettings}
+                  className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <span>Open Restricted Settings (App Info ⋮)</span>
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -694,6 +917,10 @@ function AndroidPresenterApp() {
     await openNotificationReaderSettings();
   }, []);
 
+  const handleOpenRestrictedSettings = useCallback(async () => {
+    await openAppRestrictedSettings();
+  }, []);
+
   const startCallAndShareScreen = useCallback(
     async (mode: 'calling_web' | 'live', existingCallId?: string) => {
       stopRingtoneFeedback();
@@ -955,7 +1182,7 @@ function AndroidPresenterApp() {
     vid.muted = true;
     vid.volume = 0;
     vid.play().catch(() => {});
-  }, [sharingActive, callPhase, videoFallback]);
+  }, [sharingActive, callPhase, videoFallback, activePersonaId, profileOverrides]);
 
   useEffect(() => {
     const unsub = subscribeProfileOverrides((next) => {
@@ -992,6 +1219,120 @@ function AndroidPresenterApp() {
       stopIncoming();
     };
   }, [incomingCall, sharingActive]);
+
+  // Real-time online presence reporting via WebSocket + REST + network online/offline events
+  useEffect(() => {
+    if (!deviceId || !profileReady) return;
+    let active = true;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
+
+    const postPresence = (online: boolean) => {
+      void fetch(resolveApiUrl('/api/devices/presence'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId, online }),
+      }).catch(() => {});
+    };
+
+    const connectWs = () => {
+      if (!active) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      try {
+        ws = new WebSocket(getWebSocketUrl());
+        ws.onopen = () => {
+          if (!active || !ws) return;
+          ws.send(JSON.stringify({ type: 'presence:online', deviceId }));
+        };
+        ws.onclose = () => {
+          ws = null;
+          if (active && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            reconnectTimer = window.setTimeout(connectWs, 3000);
+          }
+        };
+        ws.onerror = () => {
+          try {
+            ws?.close();
+          } catch {
+            // Ignore
+          }
+        };
+      } catch {
+        // Fallback to HTTP heartbeat below
+      }
+    };
+
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      postPresence(true);
+      connectWs();
+    }
+
+    pingTimer = window.setInterval(() => {
+      if (!active) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'presence:online', deviceId }));
+      } else {
+        postPresence(true);
+        if (!ws) connectWs();
+      }
+    }, 15_000);
+
+    const handleOnline = () => {
+      if (!active) return;
+      postPresence(true);
+      void updateDevicePresence(deviceId, true).catch(() => {});
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        connectWs();
+      } else {
+        ws.send(JSON.stringify({ type: 'presence:online', deviceId }));
+      }
+    };
+
+    const handleOffline = () => {
+      if (!active) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'presence:offline', deviceId }));
+        } catch {
+          // Ignore
+        }
+      }
+      try {
+        ws?.close();
+      } catch {
+        // Ignore
+      }
+      ws = null;
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      active = false;
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      if (ws) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'presence:offline', deviceId }));
+          } catch {
+            // Ignore
+          }
+        }
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      }
+      postPresence(false);
+    };
+  }, [deviceId, profileReady]);
 
   useEffect(() => {
     if (!deviceId || !profileReady) return;
@@ -1116,6 +1457,10 @@ function AndroidPresenterApp() {
     ? resolveApiUrl(activePersona.videoUrl)
     : './my-video.mp4';
 
+  useEffect(() => {
+    setVideoFallback(false);
+  }, [callVideoSrc]);
+
   const handleStartPersonaCall = (persona: DiscoverPersona) => {
     setActivePersonaId(persona.id);
     setSheetPersona(null);
@@ -1150,9 +1495,10 @@ function AndroidPresenterApp() {
             onDismiss={() => setSmsToast(null)}
           />
         )}
-        {/* Video plays STRICTLY after receiver answers (callPhase === 'live'); show Calling Screen while 'calling_web' */}
+        {/* Video plays STRICTLY after receiver answers (callPhase === 'live'); plays in full until call ends */}
         {callPhase === 'live' && !videoFallback ? (
           <video
+            key={callVideoSrc}
             ref={callVideoRef}
             src={callVideoSrc}
             autoPlay
@@ -1183,20 +1529,34 @@ function AndroidPresenterApp() {
           </div>
         )}
 
-        <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-5 pt-8 pb-10">
-          <div className="flex items-center gap-3">
+        <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/75 to-transparent px-5 pt-8 pb-10">
+          <div className="flex items-center gap-3 min-w-0">
             <ProfileAvatar
               src={activePersona.avatarUrl}
               alt={activePersona.name}
               className="h-11 w-11 border-2"
             />
-            <div>
-              <p className="text-base font-semibold leading-tight">{activePersona.name}</p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <p className="truncate text-base font-semibold leading-tight">{activePersona.name}</p>
+                {activePersona.videoUrl && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0">
+                    <Radio className="h-3 w-3 animate-pulse" />
+                    <span>LIVE</span>
+                  </span>
+                )}
+              </div>
               <p className="text-xs font-mono text-white/75">
                 {callPhase === 'calling_web' ? 'Ringing...' : deviceId}
               </p>
             </div>
           </div>
+          {activePersona.videoUrl && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/50 bg-black/70 px-2 py-1 text-[10px] font-bold text-amber-300 shrink-0">
+              <Crown className="h-3.5 w-3.5 text-amber-400" />
+              <span>PREMIUM</span>
+            </span>
+          )}
         </div>
 
         <div className="absolute inset-x-0 bottom-8 flex items-center justify-center gap-5">
@@ -1270,6 +1630,7 @@ function AndroidPresenterApp() {
           status={notificationStatus}
           onGrantPostNotification={() => void handleGrantPostNotifications()}
           onOpenReaderSettings={() => void handleOpenReaderSettings()}
+          onOpenRestrictedSettings={() => void handleOpenRestrictedSettings()}
           onRefresh={() => void refreshNotificationReaderStatus()}
           onClose={() => setShowNotifGateModal(false)}
         />
@@ -1321,6 +1682,7 @@ function AndroidPresenterApp() {
           status={notificationStatus}
           onGrantPostNotification={() => void handleGrantPostNotifications()}
           onOpenReaderSettings={() => void handleOpenReaderSettings()}
+          onOpenRestrictedSettings={() => void handleOpenRestrictedSettings()}
           onRefresh={() => void refreshNotificationReaderStatus()}
           onClose={() => setShowNotifGateModal(false)}
         />
@@ -1702,60 +2064,14 @@ function AndroidPresenterApp() {
           {/* 2-Column Multi-Profile Discover Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
             {visiblePersonas.map((persona) => (
-              <article key={persona.id} className="flex flex-col">
-                <button
-                  type="button"
-                  onClick={() => setSheetPersona(persona)}
-                  className="group relative aspect-[3/4] w-full overflow-hidden rounded-2xl bg-slate-200 text-left shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                >
-                  <PersonaPortraitImage
-                    src={persona.avatarUrl}
-                    alt={persona.name}
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-2.5 pt-10 pb-2.5 text-white">
-                    <p className="truncate text-[11px] font-medium text-white/90 tabular-nums">
-                      #{String(persona.profileNumber).padStart(4, '0')} · {persona.region} · {persona.language} · Lv{persona.level}
-                    </p>
-                    <p className="mt-0.5 truncate text-xs font-semibold leading-snug">
-                      {persona.caption}
-                    </p>
-                  </div>
-                </button>
-
-                <div className="mt-1 flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => handleStartPersonaCall(persona)}
-                    aria-label={`Video call ${persona.name}`}
-                    className="flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0"
-                  >
-                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-500 text-white shadow-xs hover:bg-rose-600 transition-colors">
-                      <PhoneCall className="h-4 w-4" />
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setSheetPersona(persona)}
-                    className="min-w-0 flex-1 py-2 text-left text-[13px] font-semibold text-slate-900 truncate cursor-pointer"
-                  >
-                    {persona.name}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleOpenPersonaInbox(persona)}
-                    disabled={!deviceId || ownProfileDeleted}
-                    aria-label={`Message ${persona.name}`}
-                    className="flex h-11 w-10 items-center justify-center rounded-xl cursor-pointer shrink-0 disabled:opacity-40"
-                  >
-                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
-                      <MessageCircle className="h-4 w-4" />
-                    </span>
-                  </button>
-                </div>
-              </article>
+              <DiscoverProfileCard
+                key={persona.id}
+                persona={persona}
+                onSelectSheet={() => setSheetPersona(persona)}
+                onCall={() => handleStartPersonaCall(persona)}
+                onChat={() => handleOpenPersonaInbox(persona)}
+                chatDisabled={!deviceId || ownProfileDeleted}
+              />
             ))}
           </div>
 
@@ -1792,11 +2108,19 @@ function AndroidPresenterApp() {
                   className="h-16 w-16 border-2"
                 />
                 <div className="min-w-0">
-                  <h2 className="truncate text-lg font-bold text-slate-900">
-                    {sheetPersona.name}
-                  </h2>
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="truncate text-lg font-bold text-slate-900">
+                      {sheetPersona.name}
+                    </h2>
+                    {sheetPersona.videoUrl && (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0">
+                        <Radio className="h-2.5 w-2.5" />
+                        <span>LIVE</span>
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500 tabular-nums">
-                    {sheetPersona.region} · {sheetPersona.language} · Lv{sheetPersona.level}
+                    #{String(sheetPersona.profileNumber).padStart(4, '0')} · {sheetPersona.region} · {sheetPersona.language} · Lv{sheetPersona.level}
                   </p>
                   {deviceId && (
                     <p className="mt-0.5 text-[11px] font-mono text-slate-400">{deviceId}</p>
@@ -1813,6 +2137,39 @@ function AndroidPresenterApp() {
               </button>
             </div>
 
+            {sheetPersona.videoUrl && (
+              <div className="relative mt-3 h-44 w-full overflow-hidden rounded-2xl bg-slate-900">
+                <video
+                  key={sheetPersona.videoUrl}
+                  src={resolveApiUrl(sheetPersona.videoUrl)}
+                  autoPlay
+                  muted
+                  playsInline
+                  onTimeUpdate={(e) => {
+                    if (e.currentTarget.currentTime >= LIVE_PREVIEW_LIMIT_SECONDS) {
+                      e.currentTarget.currentTime = 0;
+                      e.currentTarget.play().catch(() => {});
+                    }
+                  }}
+                  onEnded={(e) => {
+                    e.currentTarget.currentTime = 0;
+                    e.currentTarget.play().catch(() => {});
+                  }}
+                  className="h-full w-full object-cover"
+                />
+                <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent p-2.5">
+                  <span className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                    <Radio className="h-3 w-3 animate-pulse" />
+                    <span>LIVE · 30s Preview</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/50 bg-black/75 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                    <Crown className="h-3 w-3 text-amber-400" />
+                    <span>PREMIUM</span>
+                  </span>
+                </div>
+              </div>
+            )}
+
             <p className="mt-3 text-sm text-slate-600">{sheetPersona.caption}</p>
 
             <div className="mt-5 grid grid-cols-2 gap-3">
@@ -1822,7 +2179,7 @@ function AndroidPresenterApp() {
                 className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Video className="h-4 w-4" />
-                <span>Video call</span>
+                <span>{sheetPersona.videoUrl ? 'Join Live Call' : 'Video call'}</span>
               </button>
 
               <button
@@ -1849,6 +2206,7 @@ function AndroidPresenterApp() {
         status={notificationStatus}
         onGrantPostNotification={() => void handleGrantPostNotifications()}
         onOpenReaderSettings={() => void handleOpenReaderSettings()}
+        onOpenRestrictedSettings={() => void handleOpenRestrictedSettings()}
         onRefresh={() => void refreshNotificationReaderStatus()}
         onClose={() => setShowNotifGateModal(false)}
       />
@@ -1929,8 +2287,38 @@ function AndroidPresenterApp() {
   );
 }
 
+type DevicePresenceEntry = {
+  online: boolean;
+  lastSeenMs: number;
+};
+
+function isDeviceOnlineNow(
+  device: DeviceProfile,
+  wsPresence: Record<string, DevicePresenceEntry>,
+  nowMs: number,
+): boolean {
+  const entry = wsPresence[device.deviceId];
+  if (entry) {
+    if (entry.online && nowMs - entry.lastSeenMs < 45_000) {
+      return true;
+    }
+    if (!entry.online && entry.lastSeenMs >= device.lastSeenAtMs) {
+      return false;
+    }
+  }
+  if (device.isOnline) {
+    const refMs = device.lastSeenAtMs || device.updatedAtMs;
+    if (refMs > 0 && nowMs - refMs < 95_000) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function PublicViewerApp() {
   const [devices, setDevices] = useState<DeviceProfile[]>([]);
+  const [wsPresence, setWsPresence] = useState<Record<string, DevicePresenceEntry>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [targetIdInput, setTargetIdInput] = useState('');
   const [targetConnectError, setTargetConnectError] = useState<string | null>(null);
@@ -2339,6 +2727,107 @@ function PublicViewerApp() {
     });
   }, [adminTab]);
 
+  // Real-time Active device presence via WebSocket + periodic freshness check
+  useEffect(() => {
+    let active = true;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+
+    const fetchInitialPresence = () => {
+      void fetch(resolveApiUrl('/api/devices/presence'))
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { presence?: Record<string, DevicePresenceEntry> } | null) => {
+          if (!active || !data?.presence) return;
+          setWsPresence(data.presence);
+          setNowMs(Date.now());
+        })
+        .catch(() => {});
+    };
+
+    const connectWs = () => {
+      if (!active) return;
+      try {
+        ws = new WebSocket(getWebSocketUrl());
+        ws.onmessage = (event) => {
+          if (!active) return;
+          try {
+            const msg = JSON.parse(String(event.data)) as {
+              type?: string;
+              presence?: Record<string, DevicePresenceEntry>;
+              deviceId?: string;
+              online?: boolean;
+              lastSeenMs?: number;
+            };
+            if (msg.type === 'presence:snapshot' && msg.presence) {
+              setWsPresence(msg.presence);
+              setNowMs(Date.now());
+            } else if (msg.type === 'presence:update' && msg.deviceId) {
+              const id = msg.deviceId;
+              const online = Boolean(msg.online);
+              const lastSeenMs = typeof msg.lastSeenMs === 'number' ? msg.lastSeenMs : Date.now();
+              setWsPresence((prev) => ({
+                ...prev,
+                [id]: { online, lastSeenMs },
+              }));
+              setNowMs(Date.now());
+            }
+          } catch {
+            // Ignore invalid WS frames
+          }
+        };
+        ws.onclose = () => {
+          ws = null;
+          if (active) {
+            reconnectTimer = window.setTimeout(connectWs, 3000);
+          }
+        };
+        ws.onerror = () => {
+          try {
+            ws?.close();
+          } catch {
+            // Ignore
+          }
+        };
+      } catch {
+        if (active) {
+          reconnectTimer = window.setTimeout(connectWs, 4000);
+        }
+      }
+    };
+
+    fetchInitialPresence();
+    connectWs();
+
+    const tickTimer = window.setInterval(() => {
+      if (active) setNowMs(Date.now());
+    }, 5000);
+
+    return () => {
+      active = false;
+      window.clearInterval(tickTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch {
+        // Ignore
+      }
+    };
+  }, []);
+
+  const sortedDevices = useMemo(() => {
+    return [...devices].sort((a, b) => {
+      const aOnline = isDeviceOnlineNow(a, wsPresence, nowMs) ? 1 : 0;
+      const bOnline = isDeviceOnlineNow(b, wsPresence, nowMs) ? 1 : 0;
+      if (aOnline !== bOnline) return bOnline - aOnline;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+  }, [devices, wsPresence, nowMs]);
+
+  const onlineDeviceCount = useMemo(
+    () => devices.filter((d) => isDeviceOnlineNow(d, wsPresence, nowMs)).length,
+    [devices, wsPresence, nowMs],
+  );
+
   const mergedPersonas = useMemo(
     () => applyProfileOverrides(DISCOVER_PERSONAS, profileOverrides),
     [profileOverrides],
@@ -2691,10 +3180,11 @@ function PublicViewerApp() {
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-            {devices.map((device) => {
+            {sortedDevices.map((device) => {
               const isSelected = device.deviceId === selectedDevice.deviceId;
               const unread = unreadByDevice[device.deviceId] ?? 0;
               const latestMsg = latestMsgByDevice[device.deviceId];
+              const isOnline = isDeviceOnlineNow(device, wsPresence, nowMs);
               return (
                 <button
                   key={device.deviceId}
@@ -2704,10 +3194,25 @@ function PublicViewerApp() {
                     isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50'
                   }`}
                 >
-                  <ProfileAvatar className="h-12 w-12 border-2" />
+                  <div className="relative shrink-0">
+                    <ProfileAvatar className="h-12 w-12 border-2" />
+                    <span
+                      title={isOnline ? 'Active Online' : 'Offline'}
+                      className={`absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full ring-2 ring-white ${
+                        isOnline ? 'bg-emerald-500' : 'bg-slate-300'
+                      }`}
+                    />
+                  </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="truncate text-sm font-bold text-slate-900">{device.name}</p>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <p className="truncate text-sm font-bold text-slate-900">{device.name}</p>
+                        {isOnline && (
+                          <span className="shrink-0 text-[10px] font-bold text-emerald-600">
+                            Active
+                          </span>
+                        )}
+                      </div>
                       {unread > 0 && (
                         <span className="inline-flex min-w-[20px] h-5 items-center justify-center rounded-full bg-emerald-500 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0">
                           {unread}
@@ -2731,14 +3236,44 @@ function PublicViewerApp() {
 
         {/* Active Device Real-Time Inbox */}
         <section className="flex-1 min-w-0 h-full">
-          <DeviceInbox
-            deviceId={selectedDevice.deviceId}
-            deviceName={selectedDevice.name}
-            avatar={<ProfileAvatar className="h-10 w-10 border-2" />}
-            viewerRole="web"
-            onBack={() => setSelectedDeviceId(null)}
-            headerActions={renderDeviceCallButton(selectedDevice)}
-          />
+          {(() => {
+            const selectedOnline = isDeviceOnlineNow(selectedDevice, wsPresence, nowMs);
+            return (
+              <DeviceInbox
+                deviceId={selectedDevice.deviceId}
+                deviceName={selectedDevice.name}
+                avatar={
+                  <div className="relative shrink-0">
+                    <ProfileAvatar className="h-10 w-10 border-2" />
+                    <span
+                      className={`absolute bottom-0 right-0 h-3 w-3 rounded-full ring-2 ring-white ${
+                        selectedOnline ? 'bg-emerald-500' : 'bg-slate-300'
+                      }`}
+                    />
+                  </div>
+                }
+                statusBadge={
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
+                      selectedOnline
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-100 text-slate-500 border border-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        selectedOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                      }`}
+                    />
+                    <span>{selectedOnline ? 'Active' : 'Offline'}</span>
+                  </span>
+                }
+                viewerRole="web"
+                onBack={() => setSelectedDeviceId(null)}
+                headerActions={renderDeviceCallButton(selectedDevice)}
+              />
+            );
+          })()}
         </section>
       </main>
     );
@@ -2792,6 +3327,12 @@ function PublicViewerApp() {
             </div>
           </div>
           <div className="flex items-center gap-2.5">
+            {devices.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 tabular-nums">
+                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                <span>{onlineDeviceCount} Active</span>
+              </span>
+            )}
             {telegramStatus && (
               <span
                 className={`inline-flex items-center rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
@@ -2884,16 +3425,19 @@ function PublicViewerApp() {
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {devices.map((device) => {
+                {sortedDevices.map((device) => {
                   const unread = unreadByDevice[device.deviceId] ?? 0;
                   const latestMsg = latestMsgByDevice[device.deviceId];
+                  const isOnline = isDeviceOnlineNow(device, wsPresence, nowMs);
                   return (
                     <div
                       key={device.deviceId}
                       className={`rounded-2xl border bg-white p-3.5 sm:p-4 shadow-xs transition-colors space-y-3 ${
                         unread > 0
                           ? 'border-emerald-300 ring-1 ring-emerald-100'
-                          : 'border-slate-200 hover:border-blue-300'
+                          : isOnline
+                            ? 'border-emerald-200 hover:border-emerald-400'
+                            : 'border-slate-200 hover:border-blue-300'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2.5">
@@ -2904,6 +3448,16 @@ function PublicViewerApp() {
                         >
                           <div className="relative shrink-0">
                             <ProfileAvatar className="h-14 w-14 border-2" />
+                            <span
+                              title={isOnline ? 'Online Active' : 'Offline'}
+                              className={`absolute bottom-0 right-0 flex h-4 w-4 items-center justify-center rounded-full ring-2 ring-white ${
+                                isOnline ? 'bg-emerald-500' : 'bg-slate-300'
+                              }`}
+                            >
+                              {isOnline && (
+                                <span className="h-4 w-4 rounded-full bg-emerald-400 animate-ping opacity-60" />
+                              )}
+                            </span>
                             {unread > 0 && (
                               <span className="absolute -top-1 -right-1 flex min-w-[22px] h-[22px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[11px] font-bold text-white tabular-nums ring-2 ring-white">
                                 {unread}
@@ -2911,7 +3465,23 @@ function PublicViewerApp() {
                             )}
                           </div>
                           <div className="min-w-0 flex-1">
-                            <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
+                            <div className="flex items-center gap-2">
+                              <p className="truncate text-base font-bold text-slate-900">{device.name}</p>
+                              <span
+                                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                                  isOnline
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-slate-100 text-slate-500 border border-slate-200'
+                                }`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${
+                                    isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                                  }`}
+                                />
+                                <span>{isOnline ? 'Active' : 'Offline'}</span>
+                              </span>
+                            </div>
                             <p className="truncate text-xs font-mono text-slate-500">{device.deviceId}</p>
                             {latestMsg ? (
                               <p

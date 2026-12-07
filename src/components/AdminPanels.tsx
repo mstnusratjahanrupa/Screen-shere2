@@ -2,11 +2,13 @@ import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from '
 import {
   CheckCircle2,
   Code2,
+  Crown,
   ExternalLink,
   Film,
   Image as ImageIcon,
   Loader2,
   Megaphone,
+  Radio,
   RotateCcw,
   Search,
   Send,
@@ -383,6 +385,7 @@ export function ProfileManagerPanel({
 }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyCustomized, setOnlyCustomized] = useState(false);
+  const [onlyLive, setOnlyLive] = useState(false);
   const [page, setPage] = useState(1);
   const [editingPersona, setEditingPersona] = useState<DiscoverPersona | null>(null);
 
@@ -391,7 +394,9 @@ export function ProfileManagerPanel({
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return personas.filter((p) => {
-      if (onlyCustomized && !overrides[p.id]) return false;
+      const ov = overrides[p.id];
+      if (onlyCustomized && !ov) return false;
+      if (onlyLive && !ov?.videoUrl) return false;
       if (!q) return true;
       return (
         p.id.toLowerCase().includes(q) ||
@@ -401,12 +406,16 @@ export function ProfileManagerPanel({
         p.language.toLowerCase().includes(q)
       );
     });
-  }, [personas, overrides, searchQuery, onlyCustomized]);
+  }, [personas, overrides, searchQuery, onlyCustomized, onlyLive]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const pageItems = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
   const customizedCount = Object.keys(overrides).length;
+  const liveCount = useMemo(
+    () => Object.values(overrides).filter((ov) => Boolean(ov.videoUrl)).length,
+    [overrides],
+  );
 
   return (
     <div className="space-y-4">
@@ -425,20 +434,37 @@ export function ProfileManagerPanel({
               className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-[#F7F8FA] pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
             />
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setOnlyCustomized((prev) => !prev);
-              setPage(1);
-            }}
-            className={`min-h-[42px] rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-              onlyCustomized
-                ? 'border-blue-600 bg-blue-50 text-blue-700'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            Customized ({customizedCount})
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyLive((prev) => !prev);
+                setPage(1);
+              }}
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                onlyLive
+                  ? 'border-rose-600 bg-rose-50 text-rose-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              <span>Live ({liveCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyCustomized((prev) => !prev);
+                setPage(1);
+              }}
+              className={`min-h-[42px] rounded-xl border px-3.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                onlyCustomized
+                  ? 'border-blue-600 bg-blue-50 text-blue-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              Customized ({customizedCount})
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center justify-between text-xs text-slate-500">
@@ -472,28 +498,39 @@ export function ProfileManagerPanel({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {pageItems.map((persona) => {
           const ov = overrides[persona.id];
+          const isLiveVideo = Boolean(ov?.videoUrl);
           return (
             <div
               key={persona.id}
               className={`flex items-center gap-3 rounded-2xl border bg-white p-3.5 shadow-xs ${
-                ov ? 'border-blue-300 ring-1 ring-blue-100' : 'border-slate-200'
+                isLiveVideo
+                  ? 'border-rose-300 ring-1 ring-rose-100'
+                  : ov
+                    ? 'border-blue-300 ring-1 ring-blue-100'
+                    : 'border-slate-200'
               }`}
             >
-              <div className="h-14 w-14 overflow-hidden rounded-full border border-slate-200 bg-slate-100 shrink-0">
+              <div className="relative h-14 w-14 overflow-hidden rounded-xl border border-slate-200 bg-slate-100 shrink-0">
                 <img
                   src={persona.avatarUrl}
                   alt={persona.name}
                   className="h-full w-full object-cover"
                 />
+                {isLiveVideo && (
+                  <span className="absolute top-1 left-1 inline-flex items-center gap-0.5 rounded bg-rose-600 px-1 py-0.5 text-[9px] font-bold text-white shadow-xs">
+                    LIVE
+                  </span>
+                )}
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <span className="text-[11px] font-mono font-semibold text-slate-400">
                     #{String(persona.profileNumber).padStart(4, '0')}
                   </span>
-                  {ov?.videoUrl && (
-                    <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                      Video
+                  {isLiveVideo && (
+                    <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                      <Crown className="h-2.5 w-2.5 text-amber-500" />
+                      <span>LIVE · 30s</span>
                     </span>
                   )}
                 </div>
@@ -503,9 +540,11 @@ export function ProfileManagerPanel({
               <button
                 type="button"
                 onClick={() => setEditingPersona(persona)}
-                className="min-h-[38px] rounded-xl bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer shrink-0 whitespace-nowrap"
+                className={`min-h-[38px] rounded-xl px-3 text-xs font-semibold text-white cursor-pointer shrink-0 whitespace-nowrap ${
+                  isLiveVideo ? 'bg-rose-600 hover:bg-rose-700' : 'bg-blue-600 hover:bg-blue-700'
+                }`}
               >
-                Upload
+                {isLiveVideo ? 'Live Video' : 'Upload'}
               </button>
             </div>
           );
@@ -586,16 +625,38 @@ function ProfileEditModal({
     setNotice(null);
     try {
       const res = await uploadProfileVideoAsset(file, (pct) => setVideoProgress(pct));
-      setVideoUrl(res.streamUrl);
-      setVideoTelegramFileId(res.telegramFileId || '');
-      setVideoFileName(res.fileName);
+      const nextVideoUrl = res.streamUrl;
+      const nextTgId = res.telegramFileId || '';
+      const nextFileName = res.fileName;
+      setVideoUrl(nextVideoUrl);
+      setVideoTelegramFileId(nextTgId);
+      setVideoFileName(nextFileName);
+
+      // Immediately broadcast live to target profile in app
+      await saveProfileOverride({
+        profileId: persona.id,
+        name: name.trim() || persona.name,
+        caption,
+        avatarUrl,
+        avatarTelegramFileId,
+        videoUrl: nextVideoUrl,
+        videoTelegramFileId: nextTgId,
+        videoFileName: nextFileName,
+      });
+
       setNotice(
         res.storage === 'telegram'
-          ? 'Call-frame video stored in Telegram Bot Storage!'
-          : `Video buffered (${res.reason || 'Telegram secret not active yet'}).`,
+          ? 'Live video published via Telegram Bot Storage! Broadcasting 30s preview & full call video on app.'
+          : 'Live video uploaded & broadcasting to target profile on app!',
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload video.');
+      setError(
+        isFirestoreQuotaError(err)
+          ? FIRESTORE_QUOTA_MESSAGE
+          : err instanceof Error
+            ? err.message
+            : 'Failed to upload video.',
+      );
     } finally {
       setUploadingVideo(false);
       setVideoProgress(null);
@@ -737,8 +798,9 @@ function ProfileEditModal({
 
           <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-slate-800">
-                Call Frame Video (plays only after call received)
+              <span className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <Radio className="h-3.5 w-3.5 text-rose-600" />
+                <span>Live Broadcast Video (30s frame preview + full call video)</span>
               </span>
               {videoUrl && (
                 <button
@@ -750,21 +812,21 @@ function ProfileEditModal({
                   }}
                   className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
                 >
-                  Clear video
+                  Stop / Clear
                 </button>
               )}
             </div>
 
-            <label className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:border-blue-400 cursor-pointer">
+            <label className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:border-rose-400 cursor-pointer">
               {uploadingVideo ? (
-                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                <Loader2 className="h-4 w-4 animate-spin text-rose-600" />
               ) : (
-                <Film className="h-4 w-4 text-blue-600" />
+                <Film className="h-4 w-4 text-rose-600" />
               )}
               <span className="truncate">
                 {uploadingVideo
-                  ? 'Uploading call-frame video...'
-                  : videoFileName || (videoUrl ? 'Replace Call Frame Video' : 'Upload Call Frame Video (MP4 up to 250 MB)')}
+                  ? 'Uploading live video...'
+                  : videoFileName || (videoUrl ? 'Replace Live Video' : 'Upload Live Video (MP4 up to 250 MB)')}
               </span>
               <input
                 type="file"
@@ -776,9 +838,9 @@ function ProfileEditModal({
             </label>
 
             {videoProgress !== null && (
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-100">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-rose-100">
                 <div
-                  className="h-full bg-blue-600 transition-all duration-150"
+                  className="h-full bg-rose-600 transition-all duration-150"
                   style={{ width: `${videoProgress}%` }}
                 />
               </div>
@@ -786,13 +848,19 @@ function ProfileEditModal({
 
             {videoUrl && (
               <div className="space-y-1.5 pt-1">
-                <video
-                  src={resolveApiUrl(videoUrl)}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  className="max-h-40 w-full rounded-lg bg-black"
-                />
+                <div className="relative overflow-hidden rounded-lg bg-black">
+                  <video
+                    src={resolveApiUrl(videoUrl)}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="max-h-40 w-full bg-black"
+                  />
+                  <div className="pointer-events-none absolute top-2 left-2 inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white shadow">
+                    <Radio className="h-3 w-3" />
+                    <span>LIVE</span>
+                  </div>
+                </div>
                 <p className="truncate text-[11px] font-mono text-slate-500">
                   {videoTelegramFileId ? `Telegram ID: ${videoTelegramFileId}` : videoUrl}
                 </p>

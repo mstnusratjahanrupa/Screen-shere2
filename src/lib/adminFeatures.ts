@@ -124,7 +124,7 @@ export function subscribeProfileOverrides(
   const q = query(
     collection(db, 'profile_overrides'),
     where('scope', '==', 'chatmeet'),
-    limit(500),
+    limit(1000),
   );
 
   return onSnapshot(

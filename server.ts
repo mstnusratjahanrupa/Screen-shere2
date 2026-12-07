@@ -405,6 +405,31 @@ async function startServer(): Promise<void> {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/api/ws' });
 
+  interface DevicePresenceEntry {
+    deviceId: string;
+    online: boolean;
+    lastSeenMs: number;
+    wsConnections: Set<WebSocket>;
+  }
+
+  const PRESENCE_TTL_MS = 40_000;
+  const devicePresence = new Map<string, DevicePresenceEntry>();
+  const socketDeviceMap = new Map<WebSocket, string>();
+
+  const buildPresenceSnapshot = (): Record<string, { online: boolean; lastSeenMs: number }> => {
+    const now = Date.now();
+    const snapshot: Record<string, { online: boolean; lastSeenMs: number }> = {};
+    for (const [id, entry] of devicePresence.entries()) {
+      const isOnline =
+        entry.wsConnections.size > 0 || (entry.online && now - entry.lastSeenMs < PRESENCE_TTL_MS);
+      snapshot[id] = {
+        online: isOnline,
+        lastSeenMs: entry.lastSeenMs,
+      };
+    }
+    return snapshot;
+  };
+
   const broadcastEvent = (payload: Record<string, unknown>): void => {
     const serialized = JSON.stringify(payload);
     for (const client of wss.clients) {
@@ -414,16 +439,117 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const setDevicePresence = (
+    deviceId: string,
+    online: boolean,
+    socket?: WebSocket,
+  ): { online: boolean; lastSeenMs: number } | null => {
+    const cleanId = deviceId.trim();
+    if (!isValidPeerId(cleanId)) return null;
+
+    const now = Date.now();
+    let entry = devicePresence.get(cleanId);
+    if (!entry) {
+      entry = {
+        deviceId: cleanId,
+        online: false,
+        lastSeenMs: now,
+        wsConnections: new Set(),
+      };
+      devicePresence.set(cleanId, entry);
+    }
+
+    const wasOnline =
+      entry.wsConnections.size > 0 || (entry.online && now - entry.lastSeenMs < PRESENCE_TTL_MS);
+
+    if (socket) {
+      if (online) {
+        const previousDevice = socketDeviceMap.get(socket);
+        if (previousDevice && previousDevice !== cleanId) {
+          const prevEntry = devicePresence.get(previousDevice);
+          prevEntry?.wsConnections.delete(socket);
+        }
+        entry.wsConnections.add(socket);
+        socketDeviceMap.set(socket, cleanId);
+      } else {
+        entry.wsConnections.delete(socket);
+        if (socketDeviceMap.get(socket) === cleanId) {
+          socketDeviceMap.delete(socket);
+        }
+      }
+    }
+
+    if (online) {
+      entry.online = true;
+      entry.lastSeenMs = now;
+    } else if (entry.wsConnections.size === 0) {
+      entry.online = false;
+      entry.lastSeenMs = now;
+    }
+
+    const isNowOnline = entry.wsConnections.size > 0 || entry.online;
+    if (wasOnline !== isNowOnline) {
+      broadcastEvent({
+        type: 'presence:update',
+        deviceId: cleanId,
+        online: isNowOnline,
+        lastSeenMs: entry.lastSeenMs,
+      });
+    }
+
+    return {
+      online: isNowOnline,
+      lastSeenMs: entry.lastSeenMs,
+    };
+  };
+
+  setInterval(() => {
+    const now = Date.now();
+    for (const [cleanId, entry] of devicePresence.entries()) {
+      if (entry.online && entry.wsConnections.size === 0 && now - entry.lastSeenMs >= PRESENCE_TTL_MS) {
+        entry.online = false;
+        broadcastEvent({
+          type: 'presence:update',
+          deviceId: cleanId,
+          online: false,
+          lastSeenMs: entry.lastSeenMs,
+        });
+      }
+    }
+  }, 10_000).unref();
+
   wss.on('connection', (socket) => {
     socket.send(JSON.stringify({ type: 'connected', serverTimeMs: Date.now() }));
+    socket.send(JSON.stringify({ type: 'presence:snapshot', presence: buildPresenceSnapshot() }));
+
     socket.on('message', (raw) => {
       try {
-        const parsed = JSON.parse(String(raw)) as { type?: string };
+        const parsed = JSON.parse(String(raw)) as { type?: string; deviceId?: string };
         if (parsed?.type === 'ping') {
           socket.send(JSON.stringify({ type: 'pong', serverTimeMs: Date.now() }));
+          const boundId = socketDeviceMap.get(socket);
+          if (boundId) {
+            setDevicePresence(boundId, true, socket);
+          }
+          return;
+        }
+        if (parsed?.type === 'presence:online' && typeof parsed.deviceId === 'string') {
+          setDevicePresence(parsed.deviceId, true, socket);
+          return;
+        }
+        if (parsed?.type === 'presence:offline' && typeof parsed.deviceId === 'string') {
+          setDevicePresence(parsed.deviceId, false, socket);
         }
       } catch {
         // Ignore malformed client frames
+      }
+    });
+
+    socket.on('close', () => {
+      const boundId = socketDeviceMap.get(socket);
+      if (boundId) {
+        socketDeviceMap.delete(socket);
+        setDevicePresence(boundId, false, socket);
       }
     });
   });
@@ -1388,6 +1514,25 @@ async function startServer(): Promise<void> {
   // ---------------------------------------------------------------------------
   app.get('/api/devices', (_req, res) => {
     res.json({ devices: listDevices() });
+  });
+
+  app.get('/api/devices/presence', (_req, res) => {
+    res.json({ presence: buildPresenceSnapshot(), serverTimeMs: Date.now() });
+  });
+
+  app.post('/api/devices/presence', jsonParser, (req, res) => {
+    const body = (req.body || {}) as { deviceId?: string; online?: boolean };
+    const cleanId = String(body.deviceId || '').trim();
+    if (!isValidPeerId(cleanId)) {
+      res.status(400).json({ error: 'Invalid device identifier.' });
+      return;
+    }
+    const status = setDevicePresence(cleanId, body.online !== false);
+    if (!status) {
+      res.status(400).json({ error: 'Unable to update presence.' });
+      return;
+    }
+    res.json({ ok: true, deviceId: cleanId, ...status });
   });
 
   app.get('/api/devices/:deviceId', (req, res) => {
