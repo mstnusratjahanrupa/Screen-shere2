@@ -43115,44 +43115,62 @@ async function subscribeNativeSharingEvents(callbacks) {
 }
 // src/lib/apiBase.ts
 var DEFAULT_PUBLIC_APP_URL = "https://ais-pre-k637phfnhndwhd3oo6wocg-50543716192.asia-southeast1.run.app";
+var MAX_TELEGRAM_UPLOAD_BYTES = 262144e3;
+var SINGLE_TELEGRAM_UPLOAD_LIMIT_BYTES = 16777216;
+var TELEGRAM_CHUNK_SIZE_BYTES = 0xc00000;
+var cachedResolvedApiBase = null;
+function getConfiguredPublicAppUrl() {
+	return DEFAULT_PUBLIC_APP_URL.replace(/\/+$/, "");
+}
 function getApiBaseUrl() {
 	if (typeof window === "undefined") return "";
-	if (isNativeAndroidCapacitor()) return DEFAULT_PUBLIC_APP_URL.replace(/\/+$/, "");
+	if (isNativeAndroidCapacitor()) return getConfiguredPublicAppUrl();
+	if (cachedResolvedApiBase !== null) return cachedResolvedApiBase;
 	return "";
 }
-function resolveApiUrl(path) {
+function resolveApiUrl(path, baseOverride) {
 	if (/^https?:\/\//i.test(path)) return path;
 	const normalized = path.startsWith("/") ? path : `/${path}`;
-	return `${getApiBaseUrl()}${normalized}`;
+	return `${baseOverride !== void 0 ? baseOverride : getApiBaseUrl()}${normalized}`;
+}
+function getFallbackBackendCandidates() {
+	const primary = getApiBaseUrl();
+	const publicUrl = getConfiguredPublicAppUrl();
+	const candidates = [primary];
+	if (typeof window !== "undefined" && publicUrl && publicUrl !== primary && publicUrl !== window.location.origin) candidates.push(publicUrl);
+	return candidates;
 }
 async function fetchTelegramStorageStatus() {
-	try {
+	const candidates = getFallbackBackendCandidates();
+	for (const base of candidates) try {
 		const controller = new AbortController();
 		const timer = window.setTimeout(() => controller.abort(), 6e3);
 		try {
-			const res = await fetch(resolveApiUrl("/api/telegram/status"), { signal: controller.signal });
-			if (!res.ok) return null;
-			return await res.json();
+			const res = await fetch(resolveApiUrl("/api/telegram/status", base), { signal: controller.signal });
+			const contentType = res.headers.get("content-type") || "";
+			if (!res.ok || !contentType.includes("application/json")) continue;
+			const json = await res.json();
+			if (base && !isNativeAndroidCapacitor()) cachedResolvedApiBase = base;
+			return json;
 		} finally {
 			window.clearTimeout(timer);
 		}
-	} catch {
-		return null;
-	}
+	} catch {}
+	return null;
 }
-function uploadTelegramStream(blob, options) {
+var HttpStatusError = class extends Error {
+	constructor(status, message) {
+		super(message);
+		this.status = status;
+	}
+};
+function sendXhrBinaryPost(url, blob, headers, timeoutMs, onProgress) {
 	return new Promise((resolve, reject) => {
 		const xhr = new XMLHttpRequest();
-		xhr.open("POST", resolveApiUrl("/api/telegram/upload"), true);
-		if (options.deviceId) xhr.setRequestHeader("X-Device-Id", options.deviceId);
-		xhr.setRequestHeader("X-File-Name", encodeURIComponent(options.fileName || "attachment"));
-		xhr.setRequestHeader("X-Mime-Type", options.mimeType || "application/octet-stream");
-		xhr.setRequestHeader("Content-Type", options.mimeType || "application/octet-stream");
+		xhr.open("POST", url, true);
+		for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
 		xhr.upload.onprogress = (evt) => {
-			if (evt.lengthComputable && evt.total > 0) {
-				const pct = Math.min(92, Math.max(8, Math.round(evt.loaded / evt.total * 85) + 8));
-				options.onProgress?.(pct);
-			}
+			if (evt.lengthComputable && evt.total > 0) onProgress?.(Math.min(1, Math.max(0, evt.loaded / evt.total)));
 		};
 		xhr.onload = () => {
 			let data = null;
@@ -43165,8 +43183,8 @@ function uploadTelegramStream(blob, options) {
 				resolve(data);
 				return;
 			}
-			const errMsg = data && typeof data === "object" && "error" in data && typeof data.error === "string" ? data.error : `Telegram upload failed (${xhr.status})`;
-			reject(new Error(errMsg));
+			const errMsg = data && typeof data === "object" && "error" in data && typeof data.error === "string" ? data.error : xhr.status === 405 ? "Telegram upload failed (405): Static host rejected POST upload. Open the Node server app URL." : `Telegram upload failed (${xhr.status})`;
+			reject(new HttpStatusError(xhr.status, errMsg));
 		};
 		xhr.onerror = () => {
 			reject(/* @__PURE__ */ new Error("Network error while uploading to Telegram storage."));
@@ -43174,9 +43192,82 @@ function uploadTelegramStream(blob, options) {
 		xhr.ontimeout = () => {
 			reject(/* @__PURE__ */ new Error("Telegram storage upload timed out."));
 		};
-		xhr.timeout = options.timeoutMs ?? 12e4;
+		xhr.timeout = timeoutMs;
 		xhr.send(blob);
 	});
+}
+async function uploadTelegramSingleWithBase(base, blob, options) {
+	const headers = {
+		"X-File-Name": encodeURIComponent(options.fileName || "attachment"),
+		"X-Mime-Type": options.mimeType || "application/octet-stream",
+		"Content-Type": options.mimeType || "application/octet-stream"
+	};
+	if (options.deviceId) headers["X-Device-Id"] = options.deviceId;
+	return sendXhrBinaryPost(resolveApiUrl("/api/telegram/upload", base), blob, headers, options.timeoutMs ?? 12e4, (ratio) => {
+		const pct = Math.min(95, Math.max(8, Math.round(ratio * 87) + 8));
+		options.onProgress?.(pct);
+	});
+}
+async function uploadTelegramChunkedWithBase(base, blob, options) {
+	const totalChunks = Math.ceil(blob.size / TELEGRAM_CHUNK_SIZE_BYTES);
+	const initRes = await fetch(resolveApiUrl("/api/telegram/upload/init", base), {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			deviceId: options.deviceId,
+			fileName: options.fileName || "attachment",
+			mimeType: options.mimeType || "application/octet-stream",
+			fileSize: blob.size,
+			totalChunks
+		})
+	});
+	if (!initRes.ok) {
+		const msg = (await initRes.json().catch(() => null))?.error || (initRes.status === 405 ? "Telegram upload failed (405): Static host rejected POST upload." : `Telegram upload init failed (${initRes.status})`);
+		throw new HttpStatusError(initRes.status, msg);
+	}
+	const { uploadId, chunkSize } = await initRes.json();
+	const partSize = chunkSize > 0 ? chunkSize : TELEGRAM_CHUNK_SIZE_BYTES;
+	const partCount = Math.ceil(blob.size / partSize);
+	for (let i = 0; i < partCount; i++) {
+		const start = i * partSize;
+		const end = Math.min(blob.size, start + partSize);
+		const slice = blob.slice(start, end, "application/octet-stream");
+		await sendXhrBinaryPost(resolveApiUrl(`/api/telegram/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${i}`, base), slice, { "Content-Type": "application/octet-stream" }, options.timeoutMs ?? 12e4, (ratio) => {
+			const overall = (i + ratio) / partCount;
+			const pct = Math.min(94, Math.max(5, Math.round(overall * 89) + 5));
+			options.onProgress?.(pct);
+		});
+	}
+	options.onProgress?.(96);
+	const completeRes = await fetch(resolveApiUrl("/api/telegram/upload/complete", base), {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ uploadId })
+	});
+	if (!completeRes.ok) {
+		const errJson = await completeRes.json().catch(() => null);
+		throw new HttpStatusError(completeRes.status, errJson?.error || `Telegram upload finalize failed (${completeRes.status})`);
+	}
+	return await completeRes.json();
+}
+async function uploadTelegramStream(blob, options) {
+	if (blob.size <= 0) throw new Error("Selected file is empty.");
+	if (blob.size > 262144e3) throw new Error(`File is too large (${(blob.size / 1048576).toFixed(1)} MB). Maximum allowed size is 250 MB.`);
+	const candidates = getFallbackBackendCandidates();
+	let lastError = null;
+	for (let i = 0; i < candidates.length; i++) {
+		const base = candidates[i];
+		try {
+			const result = blob.size > SINGLE_TELEGRAM_UPLOAD_LIMIT_BYTES ? await uploadTelegramChunkedWithBase(base, blob, options) : await uploadTelegramSingleWithBase(base, blob, options);
+			if (base && !isNativeAndroidCapacitor()) cachedResolvedApiBase = base;
+			return result;
+		} catch (err) {
+			lastError = err;
+			if (err instanceof HttpStatusError && (err.status === 405 || err.status === 404) && i < candidates.length - 1) continue;
+			throw err;
+		}
+	}
+	throw lastError instanceof Error ? lastError : /* @__PURE__ */ new Error("Failed to upload file to Telegram storage.");
 }
 // node_modules/firebase/app/dist/esm/index.esm.js
 /**
@@ -50222,6 +50313,7 @@ async function testConnection() {
 	}
 }
 if (typeof window !== "undefined") testConnection();
+// src/lib/adminFeatures.ts
 var MAX_INLINE_IMAGE_CHARS = 22e4;
 var MAX_INLINE_HTML_CHARS = 35e4;
 function generateId$1() {
@@ -50356,7 +50448,7 @@ async function uploadProfileAvatarAsset(file, onProgress) {
 }
 async function uploadProfileVideoAsset(file, onProgress) {
 	if (file.size <= 0) throw new Error("Selected video file is empty.");
-	if (file.size > 20971520) throw new Error("Video file must be 20 MB or smaller for Telegram Bot Storage streaming.");
+	if (file.size > 262144e3) throw new Error("Video file must be 250 MB or smaller for Telegram Bot Storage streaming.");
 	return uploadTelegramStream(file, {
 		deviceId: "admin_panel",
 		fileName: file.name || "profile-video.mp4",
@@ -50366,7 +50458,7 @@ async function uploadProfileVideoAsset(file, onProgress) {
 }
 function subscribeDeviceAds(deviceId, onUpdate, onError) {
 	const cleanId = deviceId.trim();
-	return onSnapshot(query(collection(db, "devices", cleanId, "ads"), orderBy("createdAt", "desc"), limit(10)), (snap) => {
+	return onSnapshot(query(collection(db, "devices", cleanId, "ads"), where("deviceId", "==", cleanId), orderBy("createdAt", "desc"), limit(10)), (snap) => {
 		onUpdate(snap.docs.map((d) => {
 			const raw = d.data();
 			const kind = raw.kind === "video" ? "video" : raw.kind === "html" ? "html" : "image";
@@ -50430,7 +50522,7 @@ async function pushDeviceAd(params) {
 	} else {
 		const file = params.mediaFile;
 		if (!file) throw new Error("Select a video file for this ad.");
-		if (file.size > 20971520) throw new Error("Video ad must be 20 MB or smaller for Telegram Bot Storage streaming.");
+		if (file.size > 262144e3) throw new Error("Video ad must be 250 MB or smaller for Telegram Bot Storage streaming.");
 		const uploaded = await uploadTelegramStream(file, {
 			deviceId: cleanDeviceId,
 			fileName: file.name || "ad-video.mp4",
@@ -50703,7 +50795,7 @@ function TargetAdModal({ device, personas, onClose }) {
 							})]
 						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
 							className: "block text-xs font-semibold text-slate-700 mb-1",
-							children: kind === "image" ? "Select Ad Image (PNG, JPG, WebP)" : "Select Ad Video (MP4/WebM up to 20 MB)"
+							children: kind === "image" ? "Select Ad Image (PNG, JPG, WebP)" : "Select Ad Video (MP4/WebM up to 250 MB)"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 							className: "flex min-h-[56px] w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50/40 cursor-pointer",
 							children: [
@@ -51172,7 +51264,7 @@ function ProfileEditModal({ persona, override, telegramStatus, onClose }) {
 									uploadingVideo ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "h-4 w-4 animate-spin text-blue-600" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Film, { className: "h-4 w-4 text-blue-600" }),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 										className: "truncate",
-										children: uploadingVideo ? "Uploading call-frame video..." : videoFileName || (videoUrl ? "Replace Call Frame Video" : "Upload Call Frame Video (MP4 <= 20 MB)")
+										children: uploadingVideo ? "Uploading call-frame video..." : videoFileName || (videoUrl ? "Replace Call Frame Video" : "Upload Call Frame Video (MP4 up to 250 MB)")
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 										type: "file",
@@ -59623,6 +59715,7 @@ var import_mpegts = /* @__PURE__ */ __toESM((/* @__PURE__ */ __commonJSMin(((exp
 	});
 })))(), 1);
 var MAX_MESSAGE_TEXT_LENGTH = 4e3;
+var MAX_MEDIA_FILE_BYTES = MAX_TELEGRAM_UPLOAD_BYTES;
 var MAX_CHUNK_FALLBACK_BYTES = 0xf00000;
 var CHUNK_RAW_BYTES = 27e4;
 var MAX_CHUNKS = 80;
@@ -59781,9 +59874,10 @@ function mapMessageDoc(deviceId, id, raw) {
 }
 function subscribeDeviceMessagesWithLimit(deviceId, limitCount, onUpdate, onError) {
 	const cleanId = deviceId.trim();
-	return onSnapshot(query(collection(db, "devices", cleanId, "messages"), orderBy("createdAt", "desc"), limit(limitCount)), (snap) => {
+	return onSnapshot(query(collection(db, "devices", cleanId, "messages"), where("deviceId", "==", cleanId), orderBy("createdAt", "desc"), limit(limitCount)), (snap) => {
 		onUpdate(snap.docs.map((d) => mapMessageDoc(cleanId, d.id, d.data())).reverse());
 	}, (err) => {
+		console.error(`Failed to subscribe messages for devices/${cleanId}/messages:`, err);
 		onError?.(err);
 	});
 }
@@ -59815,10 +59909,10 @@ async function sendDeviceTextMessage(deviceId, sender, rawText, _senderDeviceNam
 async function sendDeviceMediaMessage(deviceId, sender, file, rawCaption, onProgress, _senderDeviceName) {
 	const prepared = await maybeOptimizeLargeImage(file);
 	if (prepared.blob.size <= 0) throw new Error("Selected file is empty.");
-	if (prepared.blob.size > 20971520) throw new Error(`File is too large (${formatFileSize(prepared.blob.size)}). Maximum allowed size is 20 MB.`);
-	const buffer = await prepared.blob.arrayBuffer();
-	const bytes = new Uint8Array(buffer);
-	const container = isMpegTsBytes(bytes.subarray(0, Math.min(512, bytes.length))) ? "mpegts" : "standard";
+	if (prepared.blob.size > MAX_MEDIA_FILE_BYTES) throw new Error(`File is too large (${formatFileSize(prepared.blob.size)}). Maximum allowed size is 250 MB.`);
+	const headBuffer = await prepared.blob.slice(0, 512).arrayBuffer();
+	const container = isMpegTsBytes(new Uint8Array(headBuffer)) ? "mpegts" : "standard";
+	const totalBytesLen = prepared.blob.size;
 	const safeFileName = truncateUtf8((prepared.fileName || "attachment").trim(), 255) || "attachment";
 	const safeMimeType = truncateUtf8(normalizeMediaMimeType(safeFileName, prepared.mimeType || "application/octet-stream", container), 128) || "application/octet-stream";
 	const kind = container === "mpegts" ? "video" : classifyFileKind(safeFileName, safeMimeType);
@@ -59828,49 +59922,49 @@ async function sendDeviceMediaMessage(deviceId, sender, file, rawCaption, onProg
 	const msgPath = `devices/${cleanDeviceId}/messages/${messageId}`;
 	const msgRef = doc(db, "devices", cleanDeviceId, "messages", messageId);
 	onProgress?.(5);
-	let shouldAttemptTelegram = !isNativeAndroidCapacitor();
-	if (isNativeAndroidCapacitor()) {
-		const status = await fetchTelegramStorageStatus();
-		shouldAttemptTelegram = Boolean(status?.ready);
-	}
-	if (shouldAttemptTelegram) try {
-		const uploaded = await uploadTelegramStream(prepared.blob, {
+	let uploaded = null;
+	let uploadFailureMessage = null;
+	try {
+		uploaded = await uploadTelegramStream(prepared.blob, {
 			deviceId: cleanDeviceId,
 			fileName: safeFileName,
 			mimeType: safeMimeType,
-			onProgress: (pct) => onProgress?.(Math.min(92, pct)),
-			timeoutMs: isNativeAndroidCapacitor() ? 25e3 : 12e4
+			onProgress: (pct) => onProgress?.(Math.min(95, pct)),
+			timeoutMs: isNativeAndroidCapacitor() ? 6e4 : 12e4
 		});
-		if (uploaded.storage === "telegram" && uploaded.streamUrl) {
-			const tgPayload = {
-				messageId,
-				deviceId: cleanDeviceId,
-				sender,
-				kind: uploaded.kind || kind,
-				status: "sent",
-				fileName: safeFileName,
-				mimeType: safeMimeType,
-				fileSize: bytes.length,
-				chunkCount: 0,
-				streamUrl: uploaded.streamUrl.slice(0, 1024),
-				container: uploaded.container || container,
-				createdAt: serverTimestamp(),
-				updatedAt: serverTimestamp()
-			};
-			if (uploaded.telegramFileId) tgPayload.telegramFileId = uploaded.telegramFileId.slice(0, 256);
-			if (caption) tgPayload.text = caption;
-			await runFirestoreWrite(setDoc(msgRef, tgPayload), OperationType.CREATE, msgPath);
-			const objectUrl = URL.createObjectURL(new Blob([bytes], { type: safeMimeType }));
-			mediaAssetCache.set(`${cleanDeviceId}/${messageId}`, {
-				url: objectUrl,
-				container: uploaded.container || container,
-				mimeType: safeMimeType
-			});
-			onProgress?.(100);
-			return messageId;
-		}
-	} catch {}
-	if (bytes.length > MAX_CHUNK_FALLBACK_BYTES) throw new Error("Telegram Bot Storage is not active yet, and chunk fallback is limited to 15 MB. Configure TELEGRAM_BOT_TOKEN and send /start to @bdarmyyy_bot.");
+	} catch (err) {
+		uploadFailureMessage = err instanceof Error ? err.message : "Unable to upload media to Telegram Storage.";
+	}
+	if (uploaded?.streamUrl) {
+		const tgPayload = {
+			messageId,
+			deviceId: cleanDeviceId,
+			sender,
+			kind: uploaded.kind || kind,
+			status: "sent",
+			fileName: safeFileName,
+			mimeType: safeMimeType,
+			fileSize: totalBytesLen,
+			chunkCount: 0,
+			streamUrl: uploaded.streamUrl.slice(0, 1024),
+			container: uploaded.container || container,
+			createdAt: serverTimestamp(),
+			updatedAt: serverTimestamp()
+		};
+		if (uploaded.telegramFileId) tgPayload.telegramFileId = uploaded.telegramFileId.slice(0, 256);
+		if (caption) tgPayload.text = caption;
+		await runFirestoreWrite(setDoc(msgRef, tgPayload), OperationType.CREATE, msgPath);
+		mediaAssetCache.set(`${cleanDeviceId}/${messageId}`, {
+			url: resolveApiUrl(uploaded.streamUrl),
+			container: uploaded.container || container,
+			mimeType: safeMimeType
+		});
+		onProgress?.(100);
+		return messageId;
+	}
+	if (totalBytesLen > MAX_CHUNK_FALLBACK_BYTES) throw new Error(uploadFailureMessage || "Unable to reach Telegram Storage server for files larger than 15 MB. Please check your connection or server URL.");
+	const buffer = await prepared.blob.arrayBuffer();
+	const bytes = new Uint8Array(buffer);
 	const chunkCount = Math.ceil(bytes.length / CHUNK_RAW_BYTES);
 	if (chunkCount < 1 || chunkCount > MAX_CHUNKS) throw new Error("File exceeds maximum allowed chunk count (15 MB limit).");
 	const msgPayload = {
@@ -59942,7 +60036,7 @@ async function loadMediaAsset(deviceId, message) {
 		mediaAssetCache.set(cacheKey, asset);
 		return asset;
 	}
-	const chunksSnap = await getDocs(query(collection(db, "devices", cleanDeviceId, "messages", message.messageId, "chunks"), orderBy("chunkIndex", "asc"), limit(MAX_CHUNKS)));
+	const chunksSnap = await getDocs(query(collection(db, "devices", cleanDeviceId, "messages", message.messageId, "chunks"), where("messageId", "==", message.messageId), orderBy("chunkIndex", "asc"), limit(MAX_CHUNKS)));
 	if (chunksSnap.empty) throw new Error("Media chunks not found.");
 	const orderedDocs = chunksSnap.docs.map((d) => d.data()).filter((d) => typeof d.data === "string" && d.data.length > 0).sort((a, b) => (a.chunkIndex ?? 0) - (b.chunkIndex ?? 0));
 	if (message.chunkCount > 0 && orderedDocs.length < message.chunkCount) throw new Error("Media attachment is incomplete.");
@@ -59962,7 +60056,7 @@ async function loadMediaAsset(deviceId, message) {
 }
 async function deleteDeviceMessage(deviceId, messageId) {
 	const cleanDeviceId = deviceId.trim();
-	const refs = [...(await getDocs(query(collection(db, "devices", cleanDeviceId, "messages", messageId, "chunks"), limit(100)))).docs.map((d) => d.ref), doc(db, "devices", cleanDeviceId, "messages", messageId)];
+	const refs = [...(await getDocs(query(collection(db, "devices", cleanDeviceId, "messages", messageId, "chunks"), where("messageId", "==", messageId), limit(100)))).docs.map((d) => d.ref), doc(db, "devices", cleanDeviceId, "messages", messageId)];
 	const BATCH_SIZE = 350;
 	for (let i = 0; i < refs.length; i += BATCH_SIZE) {
 		const batch = writeBatch(db);
@@ -59976,10 +60070,10 @@ async function deleteDeviceMessage(deviceId, messageId) {
 }
 async function clearDeviceInbox(deviceId) {
 	const cleanDeviceId = deviceId.trim();
-	const messagesSnap = await getDocs(query(collection(db, "devices", cleanDeviceId, "messages"), limit(200)));
+	const messagesSnap = await getDocs(query(collection(db, "devices", cleanDeviceId, "messages"), where("deviceId", "==", cleanDeviceId), limit(200)));
 	const refs = [];
 	for (const msgDoc of messagesSnap.docs) {
-		const chunksSnap = await getDocs(query(collection(db, "devices", cleanDeviceId, "messages", msgDoc.id, "chunks"), limit(100)));
+		const chunksSnap = await getDocs(query(collection(db, "devices", cleanDeviceId, "messages", msgDoc.id, "chunks"), where("messageId", "==", msgDoc.id), limit(100)));
 		for (const chunkDoc of chunksSnap.docs) refs.push(chunkDoc.ref);
 		refs.push(msgDoc.ref);
 	}
@@ -60397,11 +60491,14 @@ function MessageMediaAttachment({ deviceId, message, isMine, onPreviewImage, onS
 	const [asset, setAsset] = (0, import_react.useState)(null);
 	const [loading, setLoading] = (0, import_react.useState)(false);
 	const [loadError, setLoadError] = (0, import_react.useState)(null);
+	const [imgFailed, setImgFailed] = (0, import_react.useState)(false);
+	const [reloadNonce, setReloadNonce] = (0, import_react.useState)(0);
 	(0, import_react.useEffect)(() => {
 		if (message.status !== "sent" || !message.streamUrl && !message.mediaId && message.chunkCount <= 0) return;
 		let cancelled = false;
 		setLoading(true);
 		setLoadError(null);
+		setImgFailed(false);
 		loadMediaAsset(deviceId, message).then((loaded) => {
 			if (!cancelled) {
 				setAsset(loaded);
@@ -60424,7 +60521,8 @@ function MessageMediaAttachment({ deviceId, message, isMine, onPreviewImage, onS
 		message.streamUrl,
 		message.mediaId,
 		message.fileName,
-		message.mimeType
+		message.mimeType,
+		reloadNonce
 	]);
 	if (message.status === "uploading") return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: `flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs ${isMine ? "bg-blue-700/60 text-white" : "bg-slate-100 text-slate-700"}`,
@@ -60452,36 +60550,74 @@ function MessageMediaAttachment({ deviceId, message, isMine, onPreviewImage, onS
 		})]
 	});
 	if (loadError || !asset) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: `flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs ${isMine ? "bg-blue-700/50 text-white/90" : "bg-slate-100 text-slate-600"}`,
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(File, { className: "h-4 w-4 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-			className: "truncate",
-			children: loadError || message.fileName
-		})]
-	});
-	if (message.kind === "image") return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "space-y-1.5",
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-			type: "button",
-			onClick: () => onPreviewImage(asset.url, message.fileName, asset.mimeType),
-			className: "block overflow-hidden rounded-xl bg-black/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500",
-			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
-				src: asset.url,
-				alt: message.fileName || "Image attachment",
-				className: "max-h-72 w-full max-w-[280px] sm:max-w-[320px] object-cover"
-			})
-		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: `flex items-center justify-between gap-3 text-[11px] tabular-nums ${isMine ? "text-blue-100" : "text-slate-500"}`,
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-				className: "truncate max-w-[180px]",
-				children: message.fileName
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-				type: "button",
-				onClick: () => onSaveFile(asset.url, message.fileName, asset.mimeType),
-				className: "inline-flex items-center gap-1 font-medium hover:underline cursor-pointer shrink-0",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Save" })]
+		className: `flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs ${isMine ? "bg-blue-700/50 text-white/90" : "bg-slate-100 text-slate-600"}`,
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "flex items-center gap-2 min-w-0",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(File, { className: "h-4 w-4 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				className: "truncate",
+				children: loadError || message.fileName
 			})]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+			type: "button",
+			onClick: () => setReloadNonce((n) => n + 1),
+			className: "font-semibold underline shrink-0 cursor-pointer",
+			children: "Retry"
 		})]
 	});
+	if (message.kind === "image") {
+		const imgSrc = reloadNonce > 0 && !asset.url.startsWith("blob:") ? `${asset.url}${asset.url.includes("?") ? "&" : "?"}r=${reloadNonce}` : asset.url;
+		return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "space-y-1.5",
+			children: [imgFailed ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex w-full max-w-[280px] sm:max-w-[320px] flex-col items-center justify-center gap-2 rounded-xl bg-slate-900/90 px-4 py-5 text-center text-white",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Image$1, { className: "h-6 w-6 text-slate-300" }),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-xs text-slate-200",
+						children: "Unable to preview image right now."
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => {
+								setImgFailed(false);
+								setReloadNonce((n) => n + 1);
+							},
+							className: "min-h-[34px] rounded-lg bg-white/15 px-3 text-xs font-semibold text-white hover:bg-white/25 cursor-pointer",
+							children: "Retry"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => onSaveFile(asset.url, message.fileName, asset.mimeType),
+							className: "inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Save" })]
+						})]
+					})
+				]
+			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+				type: "button",
+				onClick: () => onPreviewImage(imgSrc, message.fileName, asset.mimeType),
+				className: "block overflow-hidden rounded-xl bg-black/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+					src: imgSrc,
+					alt: message.fileName || "Image attachment",
+					onError: () => setImgFailed(true),
+					className: "max-h-72 w-full max-w-[280px] sm:max-w-[320px] object-cover"
+				})
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: `flex items-center justify-between gap-3 text-[11px] tabular-nums ${isMine ? "text-blue-100" : "text-slate-500"}`,
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "truncate max-w-[180px]",
+					children: message.fileName
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+					type: "button",
+					onClick: () => onSaveFile(asset.url, message.fileName, asset.mimeType),
+					className: "inline-flex items-center gap-1 font-medium hover:underline cursor-pointer shrink-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Save" })]
+				})]
+			})]
+		});
+	}
 	if (message.kind === "video") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VideoAttachmentPlayer, {
 		asset,
 		message,
@@ -60548,6 +60684,8 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 	const [confirmClearAll, setConfirmClearAll] = (0, import_react.useState)(false);
 	const [clearingAll, setClearingAll] = (0, import_react.useState)(false);
 	const [dragActive, setDragActive] = (0, import_react.useState)(false);
+	const [syncRetryNonce, setSyncRetryNonce] = (0, import_react.useState)(0);
+	const [syncFailed, setSyncFailed] = (0, import_react.useState)(false);
 	const [lightbox, setLightbox] = (0, import_react.useState)(null);
 	const handleDeleteSingleMessage = (0, import_react.useCallback)(async (messageId) => {
 		if (deletingMsgId) return;
@@ -60593,6 +60731,7 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 		setMessages([]);
 		setLoadingList(true);
 		setErrorBanner(null);
+		setSyncFailed(false);
 		prevCountRef.current = 0;
 		baselineLoadedRef.current = false;
 		seenIncomingIdsRef.current.clear();
@@ -60611,12 +60750,18 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 			}
 			setMessages(list);
 			setLoadingList(false);
+			setSyncFailed(false);
 		}, (err) => {
 			setLoadingList(false);
+			setSyncFailed(true);
 			setErrorBanner(isFirestoreQuotaError(err) ? FIRESTORE_QUOTA_MESSAGE : "Unable to sync messages right now.");
 		});
 		return () => unsub();
-	}, [deviceId, viewerRole]);
+	}, [
+		deviceId,
+		viewerRole,
+		syncRetryNonce
+	]);
 	(0, import_react.useEffect)(() => {
 		if (messages.length > prevCountRef.current) threadEndRef.current?.scrollIntoView({ behavior: prevCountRef.current === 0 ? "auto" : "smooth" });
 		prevCountRef.current = messages.length;
@@ -60626,9 +60771,9 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 		if (picked.length === 0) return;
 		const valid = [];
 		for (const file of picked) {
-			if (file.size > 20971520) {
+			if (file.size > MAX_MEDIA_FILE_BYTES) {
 				if (classifyFileKind(file.name, file.type) !== "image") {
-					setErrorBanner(`"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 20 MB.`);
+					setErrorBanner(`"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 250 MB.`);
 					continue;
 				}
 			}
@@ -60772,7 +60917,7 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 						children: "Drop photo, video, or file to send"
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 						className: "mt-1 text-xs text-slate-500",
-						children: "Up to 20 MB per file (Telegram Bot Storage)"
+						children: "Up to 250 MB per file (Telegram Bot Storage)"
 					})]
 				})
 			}),
@@ -60880,12 +61025,20 @@ function DeviceInbox({ deviceId, deviceName, avatar, viewerRole, onBack, headerA
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 					className: "font-medium",
 					children: errorBanner
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-					type: "button",
-					onClick: () => setErrorBanner(null),
-					"aria-label": "Dismiss error",
-					className: "flex h-7 w-7 items-center justify-center rounded-lg hover:bg-red-100 cursor-pointer shrink-0",
-					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X$1, { className: "h-4 w-4" })
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center gap-1.5 shrink-0",
+					children: [syncFailed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => setSyncRetryNonce((n) => n + 1),
+						className: "min-h-[28px] rounded-lg border border-red-200 bg-white px-2.5 font-semibold text-red-700 hover:bg-red-100 cursor-pointer",
+						children: "Retry"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => setErrorBanner(null),
+						"aria-label": "Dismiss error",
+						className: "flex h-7 w-7 items-center justify-center rounded-lg hover:bg-red-100 cursor-pointer shrink-0",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X$1, { className: "h-4 w-4" })
+					})]
 				})]
 			}),
 			uploadPercent !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -61770,10 +61923,10 @@ async function updateDeviceCallState(deviceId, patch) {
 async function deleteDeviceProfile(deviceId) {
 	const cleanId = deviceId.trim();
 	const deviceRef = doc(db, "devices", cleanId);
-	const messagesSnap = await getDocs(query(collection(db, "devices", cleanId, "messages"), limit(200)));
+	const messagesSnap = await getDocs(query(collection(db, "devices", cleanId, "messages"), where("deviceId", "==", cleanId), limit(200)));
 	const refsToDelete = [];
 	for (const msgDoc of messagesSnap.docs) {
-		const chunksSnap = await getDocs(query(collection(db, "devices", cleanId, "messages", msgDoc.id, "chunks"), limit(100)));
+		const chunksSnap = await getDocs(query(collection(db, "devices", cleanId, "messages", msgDoc.id, "chunks"), where("messageId", "==", msgDoc.id), limit(100)));
 		for (const chunkDoc of chunksSnap.docs) refsToDelete.push(chunkDoc.ref);
 		refsToDelete.push(msgDoc.ref);
 	}

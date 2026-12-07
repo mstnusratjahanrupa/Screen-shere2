@@ -269,7 +269,7 @@ service cloud.firestore {
         && (!('text' in data) || (data.text is string && data.text.size() <= 4000))
         && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 255))
         && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 128))
-        && (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 20971520))
+        && (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 262144000))
         && (!('streamUrl' in data) || (data.streamUrl is string && data.streamUrl.size() <= 1024))
         && (!('telegramFileId' in data) || (data.telegramFileId is string && data.telegramFileId.size() <= 256))
         && (!('container' in data) || (data.container is string && data.container in ['standard', 'mpegts']))

@@ -246,6 +246,8 @@ function MessageMediaAttachment({
   const [asset, setAsset] = useState<LoadedMediaAsset | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [imgFailed, setImgFailed] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     if (message.status !== 'sent' || (!message.streamUrl && !message.mediaId && message.chunkCount <= 0)) {
@@ -255,6 +257,7 @@ function MessageMediaAttachment({
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
+    setImgFailed(false);
 
     loadMediaAsset(deviceId, message)
       .then((loaded) => {
@@ -282,6 +285,7 @@ function MessageMediaAttachment({
     message.mediaId,
     message.fileName,
     message.mimeType,
+    reloadNonce,
   ]);
 
   if (message.status === 'uploading') {
@@ -317,30 +321,72 @@ function MessageMediaAttachment({
   if (loadError || !asset) {
     return (
       <div
-        className={`flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs ${
+        className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs ${
           isMine ? 'bg-blue-700/50 text-white/90' : 'bg-slate-100 text-slate-600'
         }`}
       >
-        <FileIcon className="h-4 w-4 shrink-0" />
-        <span className="truncate">{loadError || message.fileName}</span>
+        <div className="flex items-center gap-2 min-w-0">
+          <FileIcon className="h-4 w-4 shrink-0" />
+          <span className="truncate">{loadError || message.fileName}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setReloadNonce((n) => n + 1)}
+          className="font-semibold underline shrink-0 cursor-pointer"
+        >
+          Retry
+        </button>
       </div>
     );
   }
 
   if (message.kind === 'image') {
+    const imgSrc =
+      reloadNonce > 0 && !asset.url.startsWith('blob:')
+        ? `${asset.url}${asset.url.includes('?') ? '&' : '?'}r=${reloadNonce}`
+        : asset.url;
+
     return (
       <div className="space-y-1.5">
-        <button
-          type="button"
-          onClick={() => onPreviewImage(asset.url, message.fileName, asset.mimeType)}
-          className="block overflow-hidden rounded-xl bg-black/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-        >
-          <img
-            src={asset.url}
-            alt={message.fileName || 'Image attachment'}
-            className="max-h-72 w-full max-w-[280px] sm:max-w-[320px] object-cover"
-          />
-        </button>
+        {imgFailed ? (
+          <div className="flex w-full max-w-[280px] sm:max-w-[320px] flex-col items-center justify-center gap-2 rounded-xl bg-slate-900/90 px-4 py-5 text-center text-white">
+            <ImageIcon className="h-6 w-6 text-slate-300" />
+            <p className="text-xs text-slate-200">Unable to preview image right now.</p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setImgFailed(false);
+                  setReloadNonce((n) => n + 1);
+                }}
+                className="min-h-[34px] rounded-lg bg-white/15 px-3 text-xs font-semibold text-white hover:bg-white/25 cursor-pointer"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => onSaveFile(asset.url, message.fileName, asset.mimeType)}
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Save</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onPreviewImage(imgSrc, message.fileName, asset.mimeType)}
+            className="block overflow-hidden rounded-xl bg-black/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            <img
+              src={imgSrc}
+              alt={message.fileName || 'Image attachment'}
+              onError={() => setImgFailed(true)}
+              className="max-h-72 w-full max-w-[280px] sm:max-w-[320px] object-cover"
+            />
+          </button>
+        )}
         <div
           className={`flex items-center justify-between gap-3 text-[11px] tabular-nums ${
             isMine ? 'text-blue-100' : 'text-slate-500'
@@ -449,6 +495,8 @@ export function DeviceInbox({
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
+  const [syncFailed, setSyncFailed] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; fileName: string; mimeType: string } | null>(
     null,
   );
@@ -510,6 +558,7 @@ export function DeviceInbox({
     setMessages([]);
     setLoadingList(true);
     setErrorBanner(null);
+    setSyncFailed(false);
     prevCountRef.current = 0;
     baselineLoadedRef.current = false;
     seenIncomingIdsRef.current.clear();
@@ -539,9 +588,11 @@ export function DeviceInbox({
         }
         setMessages(list);
         setLoadingList(false);
+        setSyncFailed(false);
       },
       (err) => {
         setLoadingList(false);
+        setSyncFailed(true);
         setErrorBanner(
           isFirestoreQuotaError(err)
             ? FIRESTORE_QUOTA_MESSAGE
@@ -551,7 +602,7 @@ export function DeviceInbox({
     );
 
     return () => unsub();
-  }, [deviceId, viewerRole]);
+  }, [deviceId, viewerRole, syncRetryNonce]);
 
   useEffect(() => {
     if (messages.length > prevCountRef.current) {
@@ -570,7 +621,7 @@ export function DeviceInbox({
         const kind = classifyFileKind(file.name, file.type);
         if (kind !== 'image') {
           setErrorBanner(
-            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 20 MB.`,
+            `"${file.name}" is ${formatFileSize(file.size)}. Maximum supported file size is 250 MB.`,
           );
           continue;
         }
@@ -735,7 +786,7 @@ export function DeviceInbox({
         <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-blue-600/10 backdrop-blur-[2px] border-2 border-dashed border-blue-600">
           <div className="rounded-2xl bg-white px-6 py-4 text-center shadow-lg">
             <p className="text-sm font-semibold text-slate-900">Drop photo, video, or file to send</p>
-            <p className="mt-1 text-xs text-slate-500">Up to 20 MB per file (Telegram Bot Storage)</p>
+            <p className="mt-1 text-xs text-slate-500">Up to 250 MB per file (Telegram Bot Storage)</p>
           </div>
         </div>
       )}
@@ -862,14 +913,25 @@ export function DeviceInbox({
       {errorBanner && (
         <div className="mx-3 sm:mx-5 mb-2 flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
           <span className="font-medium">{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner(null)}
-            aria-label="Dismiss error"
-            className="flex h-7 w-7 items-center justify-center rounded-lg hover:bg-red-100 cursor-pointer shrink-0"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {syncFailed && (
+              <button
+                type="button"
+                onClick={() => setSyncRetryNonce((n) => n + 1)}
+                className="min-h-[28px] rounded-lg border border-red-200 bg-white px-2.5 font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setErrorBanner(null)}
+              aria-label="Dismiss error"
+              className="flex h-7 w-7 items-center justify-center rounded-lg hover:bg-red-100 cursor-pointer shrink-0"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 

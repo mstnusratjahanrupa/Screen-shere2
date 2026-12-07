@@ -12,7 +12,11 @@ import {
   where,
   type Timestamp,
 } from 'firebase/firestore';
-import { uploadTelegramStream, type UploadedTelegramMedia } from './apiBase';
+import {
+  MAX_TELEGRAM_UPLOAD_BYTES,
+  uploadTelegramStream,
+  type UploadedTelegramMedia,
+} from './apiBase';
 import { type ProfileOverride } from './discoverProfiles';
 import { db, OperationType, runFirestoreWrite } from './firebase';
 
@@ -35,7 +39,7 @@ export interface DeviceAd {
   updatedAtMs: number;
 }
 
-export const MAX_TELEGRAM_UPLOAD_BYTES = 20 * 1024 * 1024;
+export { MAX_TELEGRAM_UPLOAD_BYTES };
 const MAX_INLINE_IMAGE_CHARS = 220_000;
 const MAX_INLINE_HTML_CHARS = 350_000;
 
@@ -261,7 +265,7 @@ export async function uploadProfileVideoAsset(
     throw new Error('Selected video file is empty.');
   }
   if (file.size > MAX_TELEGRAM_UPLOAD_BYTES) {
-    throw new Error('Video file must be 20 MB or smaller for Telegram Bot Storage streaming.');
+    throw new Error('Video file must be 250 MB or smaller for Telegram Bot Storage streaming.');
   }
   return uploadTelegramStream(file, {
     deviceId: 'admin_panel',
@@ -279,6 +283,7 @@ export function subscribeDeviceAds(
   const cleanId = deviceId.trim();
   const q = query(
     collection(db, 'devices', cleanId, 'ads'),
+    where('deviceId', '==', cleanId),
     orderBy('createdAt', 'desc'),
     limit(10),
   );
@@ -377,7 +382,7 @@ export async function pushDeviceAd(params: {
       throw new Error('Select a video file for this ad.');
     }
     if (file.size > MAX_TELEGRAM_UPLOAD_BYTES) {
-      throw new Error('Video ad must be 20 MB or smaller for Telegram Bot Storage streaming.');
+      throw new Error('Video ad must be 250 MB or smaller for Telegram Bot Storage streaming.');
     }
     const uploaded = await uploadTelegramStream(file, {
       deviceId: cleanDeviceId,

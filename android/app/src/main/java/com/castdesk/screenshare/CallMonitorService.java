@@ -422,6 +422,11 @@ public class CallMonitorService extends Service {
 
             JSONObject structuredQuery = new JSONObject();
             structuredQuery.put("from", new JSONArray().put(new JSONObject().put("collectionId", "messages")));
+            structuredQuery.put("where", new JSONObject().put("fieldFilter", new JSONObject()
+                .put("field", new JSONObject().put("fieldPath", "deviceId"))
+                .put("op", "EQUAL")
+                .put("value", new JSONObject().put("stringValue", deviceId))
+            ));
             structuredQuery.put("orderBy", new JSONArray().put(
                 new JSONObject()
                     .put("field", new JSONObject().put("fieldPath", "createdAt"))

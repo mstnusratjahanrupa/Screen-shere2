@@ -8,8 +8,8 @@
 5. `RoomViewer` documents inside `/screen_rooms/{roomId}/viewers/{viewerId}` require the parent `ScreenRoom` to exist and be `live` (`Master Gate`), and `roomId` + `viewerId` fields must match the path variables.
 6. Every `IceCandidate` document in `offerCandidates` or `answerCandidates` requires the parent `ScreenRoom` to be `live` and the parent `RoomViewer` to exist, with strict string size caps (`<= 2048`).
 7. `/devices/{deviceId}` profiles enforce `deviceId == deviceId`, `scope == 'chatmeet'`, valid `callState` enum values, immutable `deviceId`/`scope`/`createdAt`, require list queries to filter by `scope == 'chatmeet'`, and require valid peer IDs for deletion.
-8. `/devices/{deviceId}/messages/{messageId}` requires the parent `DeviceProfile` to exist (`Master Gate`), caps text (`<= 4000`), fileName (`<= 255`), fileSize (`<= 15 MB`), and chunkCount (`<= 80`), locks updates once `status == 'sent'`, and permits validated deletion by `deviceId` and `messageId`.
-9. `/devices/{deviceId}/messages/{messageId}/chunks/{chunkId}` requires the parent `DeviceMessage` to exist, bounds `chunkIndex` (`0..79`) and chunk payload (`<= 400000` chars), forbids updates, and permits validated cleanup deletion.
+8. `/devices/{deviceId}/messages/{messageId}` requires the parent `DeviceProfile` to exist (`Master Gate`), caps text (`<= 4000`), fileName (`<= 255`), fileSize (`<= 250 MB` / `262144000` bytes), and chunkCount (`<= 80`), enforces `resource.data.deviceId == deviceId` on `list` queries, locks updates once `status == 'sent'`, and permits validated deletion by `deviceId` and `messageId`.
+9. `/devices/{deviceId}/messages/{messageId}/chunks/{chunkId}` requires the parent `DeviceMessage` to exist, enforces `resource.data.messageId == messageId` on `list` queries, bounds `chunkIndex` (`0..79`) and chunk payload (`<= 400000` chars), forbids updates, and permits validated cleanup deletion.
 10. `/call_signals/latest` only accepts the fixed document ID `'latest'` and strictly validates `callId`, `status`, and server timestamp `updatedAt`.
 11. Shadow fields, oversized payloads, invalid types, and client-forged timestamps are rejected across all collections.
 

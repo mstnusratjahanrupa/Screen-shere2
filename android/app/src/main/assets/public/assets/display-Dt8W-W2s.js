@@ -1,4 +1,4 @@
-import { i as registerSW, n as App, o as require_client, r as require_jsx_runtime, s as require_react, t as ErrorBoundary } from "./src-DFOd1bi6.js";
+import { i as registerSW, n as App, o as require_client, r as require_jsx_runtime, s as require_react, t as ErrorBoundary } from "./src-iGQoLzGz.js";
 // src/DisplayApp.tsx
 var import_react = require_react();
 var import_client = require_client();

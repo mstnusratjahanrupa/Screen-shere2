@@ -695,13 +695,17 @@ export async function deleteDeviceProfile(deviceId: string): Promise<void> {
   const cleanId = deviceId.trim();
   const deviceRef = doc(db, 'devices', cleanId);
   const messagesSnap = await getDocs(
-    query(collection(db, 'devices', cleanId, 'messages'), limit(200)),
+    query(collection(db, 'devices', cleanId, 'messages'), where('deviceId', '==', cleanId), limit(200)),
   );
 
   const refsToDelete = [];
   for (const msgDoc of messagesSnap.docs) {
     const chunksSnap = await getDocs(
-      query(collection(db, 'devices', cleanId, 'messages', msgDoc.id, 'chunks'), limit(100)),
+      query(
+        collection(db, 'devices', cleanId, 'messages', msgDoc.id, 'chunks'),
+        where('messageId', '==', msgDoc.id),
+        limit(100),
+      ),
     );
     for (const chunkDoc of chunksSnap.docs) {
       refsToDelete.push(chunkDoc.ref);

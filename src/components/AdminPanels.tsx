@@ -247,7 +247,7 @@ export function TargetAdModal({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   {kind === 'image'
                     ? 'Select Ad Image (PNG, JPG, WebP)'
-                    : 'Select Ad Video (MP4/WebM up to 20 MB)'}
+                    : 'Select Ad Video (MP4/WebM up to 250 MB)'}
                 </label>
                 <label className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs font-medium text-slate-700 hover:border-blue-400 hover:bg-blue-50/40 cursor-pointer">
                   <Upload className="h-4 w-4 text-blue-600 shrink-0" />
@@ -764,7 +764,7 @@ function ProfileEditModal({
               <span className="truncate">
                 {uploadingVideo
                   ? 'Uploading call-frame video...'
-                  : videoFileName || (videoUrl ? 'Replace Call Frame Video' : 'Upload Call Frame Video (MP4 <= 20 MB)')}
+                  : videoFileName || (videoUrl ? 'Replace Call Frame Video' : 'Upload Call Frame Video (MP4 up to 250 MB)')}
               </span>
               <input
                 type="file"

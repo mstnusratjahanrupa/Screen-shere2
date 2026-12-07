@@ -12,8 +12,10 @@ export const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const STORE_FILE = path.resolve(DATA_DIR, 'chatmeet-store.json');
 const STORE_TMP_FILE = path.resolve(DATA_DIR, 'chatmeet-store.json.tmp');
 
-export const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
-export const MAX_TELEGRAM_BOT_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = 250 * 1024 * 1024;
+export const MAX_TELEGRAM_BOT_FILE_BYTES = 250 * 1024 * 1024;
+export const MAX_TELEGRAM_SINGLE_PART_BYTES = 16 * 1024 * 1024;
+export const TELEGRAM_UPLOAD_CHUNK_BYTES = 12 * 1024 * 1024;
 export const MAX_TEXT_LENGTH = 4000;
 export const MAX_FILENAME_LENGTH = 255;
 export const MAX_MIMETYPE_LENGTH = 128;
@@ -77,6 +79,7 @@ export interface TelegramMediaMeta {
   fileSize: number;
   container: MediaContainerFormat;
   kind: Exclude<DeviceMessageKind, 'text'>;
+  parts?: Array<{ fileId: string; size: number }>;
   createdAtMs: number;
 }
 

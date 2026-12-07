@@ -419,7 +419,7 @@
         },
         "fileSize": {
           "type": "number",
-          "description": "Total byte size of the attached media or file."
+          "description": "Total byte size of the attached media or file (up to 250 MB / 262144000 bytes)."
         },
         "chunkCount": {
           "type": "number",
