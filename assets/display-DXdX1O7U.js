@@ -1,0 +1,1 @@
+import{i as e,n as t,o as n,r,s as i,t as a}from"./src-QGqWmBpt.js";var o=i(),s=n(),c=r();function l(){return(0,c.jsx)(t,{})}e({immediate:!0}),(0,s.createRoot)(document.getElementById(`root`)).render((0,c.jsx)(o.StrictMode,{children:(0,c.jsx)(a,{children:(0,c.jsx)(l,{})})}));
